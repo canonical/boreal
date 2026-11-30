@@ -25,6 +25,9 @@ fixture `dut-fail` returns a failed test verdict with a report; an unknown DUT
 is not tested. Neither outcome cancels the other devices. Nothing is submitted
 automatically. Run `dut-scan` before the device workflows.
 
+The separate [`cachy` proof of concept](temporal/cachy/README.md) runs against
+temporary Git fixture repositories and is not registered on the Beijing host.
+
 ## Run locally
 
 Use Nix and rootless Podman on Linux. Hyphenated workflow names require a

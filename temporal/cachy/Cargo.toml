@@ -1,0 +1,28 @@
+[package]
+name = "cachy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autobins = false
+
+[[bin]]
+name = "cachy"
+path = "main.rs"
+
+[[bin]]
+name = "schema"
+path = "main.rs"
+
+[dependencies]
+boreal-sdk.workspace = true
+enum-map = "3.1"
+futures.workspace = true
+git2 = "0.21.0"
+schemars.workspace = true
+serde.workspace = true
+temporalio-common.workspace = true
+temporalio-macros.workspace = true
+temporalio-sdk.workspace = true
+temporalio-workflow.workspace = true
+tokio = { version = "1", features = ["rt"] }

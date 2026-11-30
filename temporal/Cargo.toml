@@ -1,11 +1,14 @@
 [workspace]
-members = ["lab-worker"]
+members = [
+  "lab-worker",
+  "cachy"
+]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
