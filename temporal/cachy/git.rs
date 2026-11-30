@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     env, fs, io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -51,7 +51,8 @@ fn reconcile(root: &Path, spec: &spec::Repository) -> Result<git2::Repository, E
     let root = root.canonicalize().map_err(wrap_error)?;
     let id = format!("{}-{}", spec.name, spec.uid);
     let repo_path = root.join(&id);
-    let worktree_root = root.join(format!("{id}.worktrees"));
+    let worktree_root = checkout_root(&repo_path, ".worktrees");
+    let dynamic_root = checkout_root(&repo_path, ".dynamic-worktrees");
     let repo = if is_directory(&repo_path)? {
         git2::Repository::open_bare(&repo_path)?
     } else {
@@ -77,7 +78,7 @@ fn reconcile(root: &Path, spec: &spec::Repository) -> Result<git2::Repository, E
         }
     }
 
-    reconcile_worktrees(&repo, &worktree_root, spec.worktrees)?;
+    reconcile_worktrees(&repo, &worktree_root, &dynamic_root, spec.worktrees)?;
     for name in repo.remotes()?.iter() {
         let name = entry_name(name?)?;
         if !spec.remotes.iter().any(|remote| remote.name == name) {
@@ -143,9 +144,11 @@ fn validate_spec(spec: &spec::Repository) -> Result<(), Error> {
 fn reconcile_worktrees(
     repo: &git2::Repository,
     root: &Path,
+    dynamic_root: &Path,
     specs: &[spec::Worktree],
 ) -> Result<(), Error> {
     is_directory(root)?;
+    is_directory(dynamic_root)?;
     let registrations = repo.path().join("worktrees");
     is_directory(&registrations)?;
     let mut ready = HashSet::new();
@@ -162,9 +165,20 @@ fn reconcile_worktrees(
                 "invalid worktree registration name",
             ));
         }
-        let exists = managed_directory(root, path)?;
-
         let desired = specs.iter().find(|spec| spec.name == name);
+        let dynamic = path.starts_with(dynamic_root);
+        let exists = if dynamic {
+            if path != dynamic_root.join(name) {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    ErrorClass::Worktree,
+                    "dynamic worktree path does not match its registration name",
+                ));
+            }
+            managed_directory(dynamic_root, path)?
+        } else {
+            managed_directory(root, path)?
+        };
         if desired.is_some_and(|spec| path != root.join(spec.path)) {
             return Err(Error::new(
                 ErrorCode::Modified,
@@ -221,6 +235,9 @@ fn reconcile_worktrees(
         } else {
             None
         };
+        if dynamic {
+            continue;
+        }
         if tree.is_locked()? != git2::WorktreeLockStatus::Unlocked {
             return Err(Error::new(
                 ErrorCode::Locked,
@@ -318,6 +335,12 @@ fn reconcile_worktrees(
         }
     }
     Ok(())
+}
+
+fn checkout_root(repo_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = repo_path.file_name().unwrap().to_os_string();
+    name.push(suffix);
+    repo_path.with_file_name(name)
 }
 
 fn prune_worktree(tree: &git2::Worktree, checkout: Option<&git2::Repository>) -> Result<(), Error> {
@@ -599,6 +622,41 @@ mod tests {
         fs::remove_dir_all(&path).unwrap();
         reconcile(&root.0, &desired).unwrap();
         assert!(path.join(".git").is_file());
+    }
+
+    #[test]
+    fn test_reconcile_keeps_dynamic_worktrees_when_pruning_static_worktrees() {
+        let root = Scratch::new();
+        seed(&root.0, "build");
+        let desired = spec::Repository {
+            worktrees: &[CHECKOUT],
+            ..BASE
+        };
+        let repo = reconcile(&root.0, &desired).unwrap();
+        let commit = repo
+            .find_reference("refs/heads/build")
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        let branch = repo
+            .branch("draft", &commit, false)
+            .unwrap()
+            .into_reference();
+        let dynamic_root = checkout_root(repo.path(), ".dynamic-worktrees");
+        fs::create_dir(&dynamic_root).unwrap();
+        let path = dynamic_root.join("draft");
+        let mut options = git2::WorktreeAddOptions::new();
+        options.reference(Some(&branch)).lock(true);
+        repo.worktree("draft", &path, Some(&options)).unwrap();
+
+        let repo = reconcile(&root.0, &BASE).unwrap();
+        assert!(repo.find_worktree("build").is_err());
+        let draft = repo.find_worktree("draft").unwrap();
+        assert_eq!(draft.path(), path);
+        assert_ne!(
+            draft.is_locked().unwrap(),
+            git2::WorktreeLockStatus::Unlocked
+        );
     }
 
     #[test]
