@@ -30,7 +30,7 @@
     in
     {
       devShells = forAllSystems (pkgs: {
-        default = boreal.lib.mkDevShell pkgs {};
+        default = boreal.lib.mkDevShell pkgs { extraPackages = [ pkgs.openssl ]; };
       });
 
       packages = forAllSystems (

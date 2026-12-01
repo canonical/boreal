@@ -490,6 +490,394 @@ pub struct CacheManager<R: Repository> {
     repos: EnumMap<R, git2::Repository>,
 }
 
+impl<R: Repository> CacheManager<R> {
+    /// Validate and reconcile the configured caches before scheduled maintenance.
+    pub fn new_strict() -> Result<Self, Error> {
+        Self::load(Path::new(CACHE_ROOT), reconcile)
+    }
+
+    /// Open initialized caches without fetching, reconciling, or pruning them.
+    pub fn open() -> Result<Self, Error> {
+        Self::load(Path::new(CACHE_ROOT), open_cache)
+    }
+
+    fn load(
+        root: &Path,
+        mut open: impl FnMut(&Path, &spec::Repository) -> Result<git2::Repository, Error>,
+    ) -> Result<Self, Error> {
+        let repos = EnumMap::try_from_fn(|key: R| open(root, key.spec()))?;
+        Ok(Self { repos })
+    }
+
+    pub fn get_worktree(&self, key: R, name: &str) -> Result<git2::Worktree, Error> {
+        if !is_component(name) {
+            return Err(Error::new(
+                ErrorCode::InvalidSpec,
+                ErrorClass::Worktree,
+                "invalid worktree name",
+            ));
+        }
+        let tree = self.repos[key].find_worktree(name)?;
+        tree.validate()?;
+        Ok(tree)
+    }
+
+    /// Create a branch at `base`, or an unborn branch if `base` is `None`.
+    /// A retry with the same worktree name and branch reopens it without resetting it.
+    pub fn create_worktree(
+        &mut self,
+        key: R,
+        name: &str,
+        branch: &str,
+        base: Option<git2::Oid>,
+    ) -> Result<git2::Worktree, Error> {
+        let reference = format!("refs/heads/{branch}");
+        if !is_component(name)
+            || name == ".git"
+            || branch.starts_with('-')
+            || branch.contains('\0')
+            || !git2::Reference::is_valid_name(&reference)
+            || key
+                .spec()
+                .worktrees
+                .iter()
+                .any(|tree| tree.name == name || tree.branch == branch)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidSpec,
+                ErrorClass::Worktree,
+                "invalid or reserved dynamic worktree name or branch",
+            ));
+        }
+
+        let repo = &self.repos[key];
+        let root = checkout_root(repo.path(), ".dynamic-worktrees");
+        let path = root.join(name);
+        let root_exists = is_directory(&root)?;
+        match repo.find_worktree(name) {
+            Ok(tree) => {
+                if tree.path() != path || !managed_directory(&root, &path)? {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        ErrorClass::Worktree,
+                        "existing worktree is not at the requested dynamic path",
+                    ));
+                }
+                let checkout = open_checkout(repo, &tree)?;
+                if checkout.find_reference("HEAD")?.symbolic_target()? != Some(reference.as_str()) {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        ErrorClass::Worktree,
+                        "existing dynamic worktree is on a different branch",
+                    ));
+                }
+                return Ok(tree);
+            }
+            Err(error) if error.code() == ErrorCode::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if managed_directory(&root, &path)? {
+            return Err(Error::new(
+                ErrorCode::Exists,
+                ErrorClass::Worktree,
+                "dynamic worktree path already exists",
+            ));
+        }
+        ensure_branch_available(repo, &reference)?;
+        if !root_exists {
+            fs::create_dir(&root).map_err(wrap_error)?;
+        }
+
+        match base {
+            Some(base) => {
+                let commit = repo.find_commit(base)?;
+                let branch = match repo.find_branch(branch, git2::BranchType::Local) {
+                    Ok(existing) if existing.get().target() == Some(base) => existing,
+                    Ok(_) => {
+                        return Err(Error::new(
+                            ErrorCode::Exists,
+                            ErrorClass::Reference,
+                            "branch already exists at a different commit",
+                        ));
+                    }
+                    Err(error) if error.code() == ErrorCode::NotFound => {
+                        repo.branch(branch, &commit, false)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                let reference = branch.into_reference();
+                let mut options = git2::WorktreeAddOptions::new();
+                options.reference(Some(&reference));
+                repo.worktree(name, &path, Some(&options))
+            }
+            None => {
+                if is_directory(&repo.path().join("worktrees").join(name))? {
+                    return Err(Error::new(
+                        ErrorCode::Exists,
+                        ErrorClass::Worktree,
+                        "orphan worktree registration already exists",
+                    ));
+                }
+                add_orphan_worktree(repo, &path, branch)?;
+                repo.find_worktree(name)
+            }
+        }
+    }
+
+    /// Push the checked-out branch without force and record its upstream.
+    pub fn push_worktree(&mut self, key: R, name: &str, remote: &str) -> Result<(), Error> {
+        if !is_component(name) {
+            return Err(Error::new(
+                ErrorCode::InvalidSpec,
+                ErrorClass::Worktree,
+                "invalid worktree name",
+            ));
+        }
+        let repo = &self.repos[key];
+        let tree = repo.find_worktree(name)?;
+        let checkout = open_checkout(repo, &tree)?;
+        let head = checkout.head()?;
+        if !head.is_branch() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                ErrorClass::Worktree,
+                "cannot push a detached worktree",
+            ));
+        }
+        let branch = head.name()?;
+        let refspec = format!("{branch}:{branch}");
+        let config = checkout.config()?;
+        let mut callbacks = remote_callbacks(&config);
+        callbacks.push_update_reference(|_, rejection| {
+            if rejection.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    ErrorClass::Reference,
+                    "remote rejected the branch update",
+                ));
+            }
+            Ok(())
+        });
+        let mut options = git2::PushOptions::new();
+        options.remote_callbacks(callbacks);
+        checkout
+            .find_remote(remote)?
+            .push(&[refspec], Some(&mut options))?;
+
+        let branch_config = format!("branch.{}", head.shorthand()?);
+        let mut config = config.open_level(git2::ConfigLevel::Local)?;
+        config.set_str(&format!("{branch_config}.remote"), remote)?;
+        config.set_str(&format!("{branch_config}.merge"), branch)
+    }
+
+    /// Fetch each remote once and fast-forward clean worktrees with an upstream.
+    /// Coordinate access to a shared cache across activities and worker processes.
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        self.repos
+            .iter()
+            .try_for_each(|(_, repo)| refresh_repo(repo))
+    }
+}
+
+fn open_cache(root: &Path, spec: &spec::Repository) -> Result<git2::Repository, Error> {
+    git2::Repository::open_bare(root.join(format!("{}-{}", spec.name, spec.uid)))
+}
+
+fn ensure_branch_available(repo: &git2::Repository, reference: &str) -> Result<(), Error> {
+    let registrations = repo.path().join("worktrees");
+    for name in repo.worktrees()?.iter() {
+        let name = entry_name(name?)?;
+        if !is_component(name) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                ErrorClass::Worktree,
+                "invalid worktree registration name",
+            ));
+        }
+        // An unborn branch has no ref yet, but its worktree's HEAD reserves it.
+        let head = fs::read_to_string(registrations.join(name).join("HEAD")).map_err(wrap_error)?;
+        if head.trim_end().strip_prefix("ref: ") == Some(reference) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                ErrorClass::Worktree,
+                "branch is already checked out in another worktree",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn open_checkout(
+    repo: &git2::Repository,
+    tree: &git2::Worktree,
+) -> Result<git2::Repository, Error> {
+    tree.validate()?;
+    let checkout = git2::Repository::open(tree.path())?;
+    let name = entry_name(tree.name()?)?;
+    if !checkout.is_worktree()
+        || checkout.commondir() != repo.path()
+        || checkout.path() != repo.path().join("worktrees").join(name)
+    {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            ErrorClass::Worktree,
+            "checkout does not match its registration",
+        ));
+    }
+    Ok(checkout)
+}
+
+fn refresh_repo(repo: &git2::Repository) -> Result<(), Error> {
+    let config = repo.config()?;
+    for name in repo.remotes()?.iter() {
+        let mut options = git2::FetchOptions::new();
+        options.remote_callbacks(remote_callbacks(&config));
+        repo.find_remote(entry_name(name?)?)?
+            .fetch::<&str>(&[], Some(&mut options), None)?;
+    }
+    let trees = repo
+        .worktrees()?
+        .iter()
+        .map(|name| repo.find_worktree(entry_name(name?)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    for tree in &trees {
+        let checkout = open_checkout(repo, tree)?;
+        let head = match checkout.head() {
+            Ok(head) if head.is_branch() => head,
+            Ok(_) => continue,
+            Err(error) if error.code() == ErrorCode::UnbornBranch => continue,
+            Err(error) => return Err(error),
+        };
+        let upstream = match checkout.branch_upstream_name(head.name()?) {
+            Ok(name) => name,
+            Err(error) if error.code() == ErrorCode::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let upstream = std::str::from_utf8(&upstream[..])?;
+        let target = checkout.find_reference(upstream)?.peel_to_commit()?;
+        let current = head.peel_to_commit()?;
+        if current.id() == target.id() || checkout.graph_descendant_of(current.id(), target.id())? {
+            continue;
+        }
+        if !checkout.graph_descendant_of(target.id(), current.id())? {
+            return Err(Error::new(
+                ErrorCode::NotFastForward,
+                ErrorClass::Worktree,
+                "worktree branch diverged from its upstream",
+            ));
+        }
+        let nested = trees
+            .iter()
+            .filter_map(|other| other.path().strip_prefix(tree.path()).ok())
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect::<Vec<_>>();
+        let current_tree = current.tree()?;
+        let target_tree = target.tree()?;
+        for path in &nested {
+            if tree_conflicts(&current_tree, path)? || tree_conflicts(&target_tree, path)? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    ErrorClass::Worktree,
+                    "tracked path overlaps a nested checkout",
+                ));
+            }
+        }
+
+        let mut options = git2::StatusOptions::new();
+        options
+            .include_untracked(true)
+            .include_ignored(true)
+            .recurse_untracked_dirs(true)
+            .recurse_ignored_dirs(true)
+            .exclude_submodules(false);
+        if checkout.state() != git2::RepositoryState::Clean
+            || checkout.statuses(Some(&mut options))?.iter().any(|entry| {
+                use std::os::unix::ffi::OsStrExt;
+                let path = Path::new(std::ffi::OsStr::from_bytes(entry.path_bytes()));
+                !matches!(entry.status(), git2::Status::WT_NEW | git2::Status::IGNORED)
+                    || !nested.iter().any(|child| path.starts_with(child))
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                ErrorClass::Worktree,
+                "refusing to update a dirty worktree",
+            ));
+        }
+        let branch = head.name()?;
+        let mut update = checkout.transaction()?;
+        update.lock_ref(branch)?;
+        if checkout.find_reference("HEAD")?.symbolic_target()? != Some(branch)
+            || checkout.refname_to_id(branch)? != current.id()
+        {
+            return Err(Error::new(
+                ErrorCode::Modified,
+                ErrorClass::Worktree,
+                "worktree HEAD changed during refresh",
+            ));
+        }
+        // Move the branch only after the index and working directory update succeeds.
+        update.set_target(branch, target.id(), None, "cachy: fast-forward")?;
+        let mut options = git2::build::CheckoutBuilder::new();
+        options.safe().overwrite_ignored(false);
+        checkout.checkout_tree(target.as_object(), Some(&mut options))?;
+        update.commit()?;
+    }
+    Ok(())
+}
+
+fn tree_conflicts(tree: &git2::Tree<'_>, nested: &Path) -> Result<bool, Error> {
+    for path in nested
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty())
+    {
+        match tree.get_path(path) {
+            Ok(entry) if path == nested || entry.kind() != Some(git2::ObjectType::Tree) => {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(error) if error.code() == ErrorCode::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn remote_callbacks(config: &git2::Config) -> git2::RemoteCallbacks<'_> {
+    use git2::{Cred, CredentialType};
+
+    let mut callbacks = git2::RemoteCallbacks::new();
+    let mut tried = CredentialType::empty();
+    callbacks.credentials(move |url, user, allowed| {
+        for kind in [
+            CredentialType::USERNAME,
+            CredentialType::SSH_KEY,
+            CredentialType::USER_PASS_PLAINTEXT,
+        ] {
+            if !allowed.contains(kind) || tried.contains(kind) {
+                continue;
+            }
+            tried.insert(kind);
+            if kind == CredentialType::USER_PASS_PLAINTEXT {
+                return Cred::credential_helper(config, url, user);
+            }
+            if let Some(user) = user {
+                return if kind == CredentialType::USERNAME {
+                    Cred::username(user)
+                } else {
+                    Cred::ssh_key_from_agent(user)
+                };
+            }
+        }
+        Err(Error::new(
+            ErrorCode::Auth,
+            ErrorClass::Net,
+            "no supported Git credential available",
+        ))
+    });
+    callbacks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +925,17 @@ mod tests {
         path: "checkout",
         branch: "build",
     };
+
+    #[derive(Clone, Copy, Enum)]
+    enum Key {
+        Example,
+    }
+
+    impl Repository for Key {
+        fn spec(&self) -> &'static spec::Repository {
+            &BASE
+        }
+    }
 
     fn seed(root: &Path, branch: &str) {
         let repo = reconcile(root, &BASE).unwrap();
@@ -719,5 +1118,152 @@ mod tests {
         let repo = reconcile(&root.0, &BASE).unwrap();
         assert!(repo.worktrees().unwrap().is_empty());
         assert!(!main.path().exists());
+    }
+
+    fn advance(remote: &git2::Repository, branch: &str, path: &str) -> git2::Oid {
+        let parent = remote
+            .find_reference(branch)
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        let mut builder = remote.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+        let blob = remote.blob(b"upstream update").unwrap();
+        builder.insert(path, blob, 0o100644).unwrap();
+        let tree = remote.find_tree(builder.write().unwrap()).unwrap();
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        remote
+            .commit(
+                Some(branch),
+                &signature,
+                &signature,
+                "upstream update",
+                &tree,
+                &[&parent],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn test_open_skips_reconciliation_and_dynamic_create_survives_reload() {
+        let root = Scratch::new();
+        assert!(CacheManager::<Key>::load(&root.0, open_cache).is_err());
+        seed(&root.0, "build");
+        let spec = spec::Repository {
+            worktrees: &[CHECKOUT],
+            ..BASE
+        };
+        let repo = reconcile(&root.0, &spec).unwrap();
+        let base = repo.refname_to_id("refs/heads/build").unwrap();
+        let mut manager = CacheManager::<Key>::load(&root.0, open_cache).unwrap();
+        assert!(manager.get_worktree(Key::Example, "build").is_ok());
+        let draft = manager
+            .create_worktree(Key::Example, "draft", "topic/draft", Some(base))
+            .unwrap();
+        let path = draft.path();
+        let checkout = git2::Repository::open(path).unwrap();
+        let parent = checkout.find_commit(base).unwrap();
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let published = checkout
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "publish",
+                &parent.tree().unwrap(),
+                &[&parent],
+            )
+            .unwrap();
+
+        let orphan = manager
+            .create_worktree(Key::Example, "empty", "topic/empty", None)
+            .unwrap();
+        assert!(
+            matches!(manager.create_worktree(Key::Example, "duplicate", "topic/empty", Some(base)), Err(error) if error.code() == ErrorCode::Conflict)
+        );
+        let empty = git2::Repository::open(orphan.path()).unwrap();
+        assert!(matches!(empty.head(), Err(error) if error.code() == ErrorCode::UnbornBranch));
+
+        let remote_path = root.0.join("remote.git");
+        let remote = git2::Repository::init_bare(&remote_path).unwrap();
+        repo.remote_set_url("origin", remote_path.to_str().unwrap())
+            .unwrap();
+        manager
+            .push_worktree(Key::Example, "draft", "origin")
+            .unwrap();
+        assert_eq!(
+            remote.refname_to_id("refs/heads/topic/draft").unwrap(),
+            published
+        );
+
+        let next = advance(&remote, "refs/heads/topic/draft", "updated");
+        assert!(
+            manager
+                .push_worktree(Key::Example, "draft", "origin")
+                .is_err()
+        );
+        assert_eq!(
+            remote.refname_to_id("refs/heads/topic/draft").unwrap(),
+            next
+        );
+        fs::write(path.join("draft-file"), "not committed").unwrap();
+        let error = manager.refresh().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Conflict);
+        assert_eq!(checkout.head().unwrap().target(), Some(published));
+        fs::remove_file(path.join("draft-file")).unwrap();
+        manager.refresh().unwrap();
+        assert_eq!(checkout.head().unwrap().target(), Some(next));
+        assert_eq!(fs::read(path.join("updated")).unwrap(), b"upstream update");
+
+        let mut manager = CacheManager::<Key>::load(&root.0, reconcile).unwrap();
+        assert!(manager.get_worktree(Key::Example, "build").is_err());
+        let reopened = manager
+            .create_worktree(Key::Example, "draft", "topic/draft", Some(base))
+            .unwrap();
+        assert_eq!(reopened.path(), path);
+        assert_eq!(checkout.head().unwrap().target(), Some(next));
+    }
+
+    #[test]
+    fn test_refresh_keeps_nested_checkout_and_rejects_upstream_path_collision() {
+        let root = Scratch::new();
+        seed(&root.0, "main");
+        let spec = spec::Repository {
+            worktrees: &[
+                spec::Worktree {
+                    name: "main",
+                    path: "main",
+                    branch: "main",
+                },
+                spec::Worktree {
+                    name: "db",
+                    path: "main/db",
+                    branch: "db",
+                },
+            ],
+            ..BASE
+        };
+        let repo = reconcile(&root.0, &spec).unwrap();
+        let remote_path = root.0.join("remote.git");
+        let remote = git2::Repository::init_bare(&remote_path).unwrap();
+        repo.remote_set_url("origin", remote_path.to_str().unwrap())
+            .unwrap();
+        let mut manager = CacheManager::<Key>::load(&root.0, open_cache).unwrap();
+        manager
+            .push_worktree(Key::Example, "main", "origin")
+            .unwrap();
+        let db = manager.get_worktree(Key::Example, "db").unwrap();
+        fs::write(db.path().join("draft"), "keep this").unwrap();
+        let main = manager.get_worktree(Key::Example, "main").unwrap();
+        let checkout = git2::Repository::open(main.path()).unwrap();
+
+        let safe = advance(&remote, "refs/heads/main", "updated");
+        manager.refresh().unwrap();
+        assert_eq!(checkout.head().unwrap().target(), Some(safe));
+        advance(&remote, "refs/heads/main", "db");
+        let error = manager.refresh().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Conflict);
+        assert!(error.message().contains("overlaps a nested checkout"));
+        assert_eq!(checkout.head().unwrap().target(), Some(safe));
+        assert_eq!(fs::read(db.path().join("draft")).unwrap(), b"keep this");
     }
 }
