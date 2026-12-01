@@ -1,8 +1,9 @@
 use std::{
     collections::HashSet,
-    env, fs, io,
+    fs, io,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use enum_map::{Enum, EnumMap};
@@ -19,8 +20,7 @@ mod spec {
         /// A relative path under `<cache>/<repo>-<uid>.worktrees`. Nested checkout
         /// paths must not be tracked by the enclosing checkout.
         pub path: &'static str,
-        /// A local branch name. If absent, Git creates an unborn checkout and
-        /// `name` must match the last component of `path`.
+        /// A local branch name. If absent, the checkout starts empty with an unborn HEAD.
         pub branch: &'static str,
     }
 
@@ -288,16 +288,7 @@ fn reconcile_worktrees(
                 branch.get().peel_to_commit()?;
                 Some(branch.into_reference())
             }
-            Err(error) if error.code() == ErrorCode::NotFound => {
-                if path.file_name().is_none_or(|name| name != spec.name) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidSpec,
-                        ErrorClass::Config,
-                        "an unborn worktree's name must match its directory name",
-                    ));
-                }
-                None
-            }
+            Err(error) if error.code() == ErrorCode::NotFound => None,
             Err(error) => return Err(error),
         };
         pending.push((spec, path, branch));
@@ -323,14 +314,7 @@ fn reconcile_worktrees(
                 repo.worktree(spec.name, &path, Some(&options))?;
             }
             None => {
-                if is_directory(&registrations.join(spec.name))? {
-                    return Err(Error::new(
-                        ErrorCode::Exists,
-                        ErrorClass::Worktree,
-                        "orphan worktree registration already exists",
-                    ));
-                }
-                add_orphan_worktree(repo, &path, spec.branch)?;
+                add_orphan_worktree(repo, spec.name, &path, spec.branch)?;
             }
         }
     }
@@ -377,41 +361,97 @@ fn prune_worktree(tree: &git2::Worktree, checkout: Option<&git2::Repository>) ->
     tree.prune(Some(&mut options))
 }
 
-fn add_orphan_worktree(repo: &git2::Repository, path: &Path, branch: &str) -> Result<(), Error> {
-    // libgit2's worktree API requires a branch that already points to a commit.
-    let output = Command::new("git")
-        .env_clear()
-        .env("PATH", env::var_os("PATH").unwrap_or_default())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .current_dir(repo.path())
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "worktree.useRelativePaths=false",
-            "worktree",
-            "add",
-            "--orphan",
-            "-b",
-            branch,
-            "--",
-        ])
-        .arg(path)
-        .output()
-        .map_err(wrap_error)?;
-    if !output.status.success() {
+fn add_orphan_worktree(
+    repo: &git2::Repository,
+    name: &str,
+    path: &Path,
+    branch: &str,
+) -> Result<git2::Worktree, Error> {
+    if is_directory(&repo.path().join("worktrees").join(name))? || is_directory(path)? {
         return Err(Error::new(
-            ErrorCode::GenericError,
+            ErrorCode::Exists,
             ErrorClass::Worktree,
-            format!(
-                "git worktree add --orphan failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            "orphan worktree registration or path already exists",
         ));
     }
-    Ok(())
+    let target = format!("refs/heads/{branch}");
+    ensure_branch_available(repo, &target)?;
+    match repo.find_reference(&target) {
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorCode::Exists,
+                ErrorClass::Reference,
+                "orphan branch already exists",
+            ));
+        }
+    }
+
+    // libgit2 needs a commit to add the linked checkout. Repointing its HEAD
+    // to the absent branch leaves the empty index and files as they are.
+    let empty = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+    let identity = git2::Signature::new("Cachy", "cachy@example.invalid", &git2::Time::new(0, 0))?;
+    let oid = repo.commit(
+        None,
+        &identity,
+        &identity,
+        "Cachy worktree bootstrap",
+        &empty,
+        &[],
+    )?;
+    let commit = repo.find_commit(oid)?;
+    let mut temporary = bootstrap_branch(repo, &commit, branch)?;
+    let result = (|| {
+        let mut options = git2::WorktreeAddOptions::new();
+        options.reference(Some(temporary.get()));
+        let tree = repo.worktree(name, path, Some(&options))?;
+        let checkout = git2::Repository::open_from_worktree(&tree)?;
+        if let Err(error) = checkout.set_head(&target) {
+            prune_worktree(&tree, Some(&checkout))?;
+            return Err(error);
+        }
+        Ok(tree)
+    })();
+
+    // Branch::delete refuses deletion if a partial checkout still uses it.
+    match (result, temporary.delete()) {
+        (Ok(tree), Ok(())) => Ok(tree),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(Error::new(
+            error.code(),
+            error.class(),
+            format!(
+                "{}; bootstrap branch cleanup failed: {}",
+                error.message(),
+                cleanup.message()
+            ),
+        )),
+    }
+}
+
+fn bootstrap_branch<'repo>(
+    repo: &'repo git2::Repository,
+    commit: &git2::Commit<'_>,
+    target: &str,
+) -> Result<git2::Branch<'repo>, Error> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("cachy-bootstrap-{}-{id}", process::id());
+        if name == target {
+            continue;
+        }
+        match ensure_branch_available(repo, &format!("refs/heads/{name}")) {
+            Ok(()) => {}
+            Err(error) if error.code() == ErrorCode::Conflict => continue,
+            Err(error) => return Err(error),
+        }
+        match repo.branch(&name, commit, false) {
+            Err(error) if error.code() == ErrorCode::Exists => continue,
+            result => return result,
+        }
+    }
 }
 
 fn managed_directory(root: &Path, path: &Path) -> Result<bool, Error> {
@@ -583,13 +623,13 @@ impl<R: Repository> CacheManager<R> {
                 "dynamic worktree path already exists",
             ));
         }
-        ensure_branch_available(repo, &reference)?;
         if !root_exists {
             fs::create_dir(&root).map_err(wrap_error)?;
         }
 
         match base {
             Some(base) => {
+                ensure_branch_available(repo, &reference)?;
                 let commit = repo.find_commit(base)?;
                 let branch = match repo.find_branch(branch, git2::BranchType::Local) {
                     Ok(existing) if existing.get().target() == Some(base) => existing,
@@ -610,17 +650,7 @@ impl<R: Repository> CacheManager<R> {
                 options.reference(Some(&reference));
                 repo.worktree(name, &path, Some(&options))
             }
-            None => {
-                if is_directory(&repo.path().join("worktrees").join(name))? {
-                    return Err(Error::new(
-                        ErrorCode::Exists,
-                        ErrorClass::Worktree,
-                        "orphan worktree registration already exists",
-                    ));
-                }
-                add_orphan_worktree(repo, &path, branch)?;
-                repo.find_worktree(name)
-            }
+            None => add_orphan_worktree(repo, name, &path, branch),
         }
     }
 
@@ -1118,6 +1148,52 @@ mod tests {
         let repo = reconcile(&root.0, &BASE).unwrap();
         assert!(repo.worktrees().unwrap().is_empty());
         assert!(!main.path().exists());
+    }
+
+    #[test]
+    fn test_reconcile_orphan_on_empty_repo_has_no_bootstrap_branch_or_parent() {
+        let root = Scratch::new();
+        let spec = spec::Repository {
+            worktrees: &[spec::Worktree {
+                name: "db",
+                path: "scratch",
+                branch: "database",
+            }],
+            ..BASE
+        };
+        let repo = reconcile(&root.0, &spec).unwrap();
+        let tree = repo.find_worktree("db").unwrap();
+        assert_eq!(tree.path().file_name().unwrap(), "scratch");
+        let checkout = open_checkout(&repo, &tree).unwrap();
+        assert_eq!(
+            checkout
+                .find_reference("HEAD")
+                .unwrap()
+                .symbolic_target()
+                .unwrap(),
+            Some("refs/heads/database")
+        );
+        assert!(matches!(checkout.head(), Err(error) if error.code() == ErrorCode::UnbornBranch));
+        assert!(repo.branches(None).unwrap().next().is_none());
+        assert!(checkout.index().unwrap().is_empty());
+        assert_eq!(fs::read_dir(tree.path()).unwrap().count(), 1);
+
+        let identity = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let empty = checkout
+            .find_tree(checkout.treebuilder(None).unwrap().write().unwrap())
+            .unwrap();
+        let first = checkout
+            .commit(
+                Some("HEAD"),
+                &identity,
+                &identity,
+                "first commit",
+                &empty,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(repo.refname_to_id("refs/heads/database").unwrap(), first);
+        assert_eq!(repo.find_commit(first).unwrap().parent_count(), 0);
     }
 
     fn advance(remote: &git2::Repository, branch: &str, path: &str) -> git2::Oid {
