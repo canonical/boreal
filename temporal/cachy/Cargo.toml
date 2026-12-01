@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 autobins = false
 
+[features]
+vault = ["boreal-sdk/read-secrets"]
+
 [[bin]]
 name = "cachy"
 path = "main.rs"
@@ -26,3 +29,4 @@ temporalio-macros.workspace = true
 temporalio-sdk.workspace = true
 temporalio-workflow.workspace = true
 tokio = { version = "1", features = ["rt"] }
+url = "2.5"

@@ -13,6 +13,8 @@ mod spec {
     pub struct Remote {
         pub name: &'static str,
         pub url: &'static str,
+        /// HTTPS login and Boreal secret name. The secret stores only the token.
+        pub https_auth: Option<(&'static str, &'static str)>,
     }
 
     pub struct Worktree {
@@ -112,6 +114,7 @@ fn validate_spec(spec: &spec::Repository) -> Result<(), Error> {
                 "invalid or duplicate remote spec",
             ));
         }
+        validate_https_auth(remote)?;
     }
 
     names.clear();
@@ -663,6 +666,12 @@ impl<R: Repository> CacheManager<R> {
                 "invalid worktree name",
             ));
         }
+        let spec = key
+            .spec()
+            .remotes
+            .iter()
+            .find(|spec| spec.name == remote)
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, ErrorClass::Config, "unknown remote"))?;
         let repo = &self.repos[key];
         let tree = repo.find_worktree(name)?;
         let checkout = open_checkout(repo, &tree)?;
@@ -676,8 +685,9 @@ impl<R: Repository> CacheManager<R> {
         }
         let branch = head.name()?;
         let refspec = format!("{branch}:{branch}");
+        let mut destination = find_remote(&checkout, spec)?;
         let config = checkout.config()?;
-        let mut callbacks = remote_callbacks(&config);
+        let mut callbacks = remote_callbacks(&config, spec);
         callbacks.push_update_reference(|_, rejection| {
             if rejection.is_some() {
                 return Err(Error::new(
@@ -690,9 +700,12 @@ impl<R: Repository> CacheManager<R> {
         });
         let mut options = git2::PushOptions::new();
         options.remote_callbacks(callbacks);
-        checkout
-            .find_remote(remote)?
-            .push(&[refspec], Some(&mut options))?;
+        if spec.https_auth.is_some() {
+            options.follow_redirects(git2::RemoteRedirect::None);
+        }
+        destination
+            .push(&[refspec], Some(&mut options))
+            .map_err(|error| sanitize_remote_error(spec, error, "authenticated push failed"))?;
 
         let branch_config = format!("branch.{}", head.shorthand()?);
         let mut config = config.open_level(git2::ConfigLevel::Local)?;
@@ -705,7 +718,7 @@ impl<R: Repository> CacheManager<R> {
     pub fn refresh(&mut self) -> Result<(), Error> {
         self.repos
             .iter()
-            .try_for_each(|(_, repo)| refresh_repo(repo))
+            .try_for_each(|(key, repo)| refresh_repo(repo, key.spec().remotes))
     }
 }
 
@@ -757,13 +770,18 @@ fn open_checkout(
     Ok(checkout)
 }
 
-fn refresh_repo(repo: &git2::Repository) -> Result<(), Error> {
+fn refresh_repo(repo: &git2::Repository, remotes: &[spec::Remote]) -> Result<(), Error> {
     let config = repo.config()?;
-    for name in repo.remotes()?.iter() {
+    for spec in remotes {
+        let mut remote = find_remote(repo, spec)?;
         let mut options = git2::FetchOptions::new();
-        options.remote_callbacks(remote_callbacks(&config));
-        repo.find_remote(entry_name(name?)?)?
-            .fetch::<&str>(&[], Some(&mut options), None)?;
+        options.remote_callbacks(remote_callbacks(&config, spec));
+        if spec.https_auth.is_some() {
+            options.follow_redirects(git2::RemoteRedirect::None);
+        }
+        remote
+            .fetch::<&str>(&[], Some(&mut options), None)
+            .map_err(|error| sanitize_remote_error(spec, error, "authenticated fetch failed"))?;
     }
     let trees = repo
         .worktrees()?
@@ -873,10 +891,100 @@ fn tree_conflicts(tree: &git2::Tree<'_>, nested: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-fn remote_callbacks(config: &git2::Config) -> git2::RemoteCallbacks<'_> {
+fn validate_https_auth(spec: &spec::Remote) -> Result<(), Error> {
+    let Some((username, secret)) = spec.https_auth else {
+        return Ok(());
+    };
+    if username.is_empty()
+        || !username
+            .bytes()
+            .all(|ch| ch.is_ascii_graphic() && ch != b':')
+        || secret.is_empty()
+        || !url::Url::parse(spec.url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.as_str() == spec.url
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidSpec,
+            ErrorClass::Config,
+            "secret-backed remotes require a canonical HTTPS URL without credentials and a login and secret name",
+        ));
+    }
+    Ok(())
+}
+
+fn find_remote<'repo>(
+    repo: &'repo git2::Repository,
+    spec: &spec::Remote,
+) -> Result<git2::Remote<'repo>, Error> {
+    validate_https_auth(spec)?;
+    if spec.https_auth.is_some() && !cfg!(feature = "vault") {
+        return Err(auth_error("secret-backed remotes require the vault build"));
+    }
+    let remote = repo.find_remote(spec.name).map_err(|error| {
+        sanitize_remote_error(spec, error, "authenticated remote lookup failed")
+    })?;
+    if spec.https_auth.is_some()
+        && (remote.url_bytes() != spec.url.as_bytes()
+            || remote
+                .pushurl_bytes()
+                .is_some_and(|url| url != spec.url.as_bytes()))
+    {
+        return Err(auth_error(
+            "Git remote does not match the configured HTTPS destination",
+        ));
+    }
+    Ok(remote)
+}
+
+fn sanitize_remote_error(spec: &spec::Remote, error: Error, message: &str) -> Error {
+    if spec.https_auth.is_some() {
+        Error::new(error.code(), error.class(), message)
+    } else {
+        error
+    }
+}
+
+fn auth_error(message: &str) -> Error {
+    Error::new(ErrorCode::Auth, ErrorClass::Net, message)
+}
+
+fn remote_callbacks<'a>(
+    config: &'a git2::Config,
+    spec: &spec::Remote,
+) -> git2::RemoteCallbacks<'a> {
     use git2::{Cred, CredentialType};
 
     let mut callbacks = git2::RemoteCallbacks::new();
+    if let Some((username, secret)) = spec.https_auth {
+        let endpoint = spec.url;
+        let mut tried = false;
+        callbacks.credentials(move |url, user, allowed| {
+            if url != endpoint || user.is_some() || !allowed.is_user_pass_plaintext() || tried {
+                return Err(auth_error("refusing unexpected Git credential challenge"));
+            }
+            tried = true;
+            let token = read_token(secret)?;
+            let token = token.trim_end_matches(['\r', '\n']);
+            if token.is_empty() || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
+                return Err(auth_error("invalid Git token"));
+            }
+            Cred::userpass_plaintext(username, token)
+                .map_err(|_| auth_error("could not construct Git credential"))
+        });
+        return callbacks;
+    }
+
+    // Never execute config-supplied credential helpers in a process with vault access.
+    if cfg!(feature = "vault") {
+        return callbacks;
+    }
+
     let mut tried = CredentialType::empty();
     callbacks.credentials(move |url, user, allowed| {
         for kind in [
@@ -906,6 +1014,16 @@ fn remote_callbacks(config: &git2::Config) -> git2::RemoteCallbacks<'_> {
         ))
     });
     callbacks
+}
+
+#[cfg(feature = "vault")]
+fn read_token(secret: &str) -> Result<String, Error> {
+    boreal_sdk::secret::read(secret).map_err(|_| auth_error("could not read Git token"))
+}
+
+#[cfg(not(feature = "vault"))]
+fn read_token(_: &str) -> Result<String, Error> {
+    Err(auth_error("secret-backed remotes require the vault build"))
 }
 
 #[cfg(test)]
@@ -947,6 +1065,7 @@ mod tests {
         remotes: &[spec::Remote {
             name: "origin",
             url: "file:///old",
+            https_auth: None,
         }],
         worktrees: &[],
     };
@@ -985,6 +1104,125 @@ mod tests {
     }
 
     #[test]
+    fn test_https_binding_requires_a_credential_free_git_endpoint() {
+        for (endpoint, valid) in [
+            ("https://github.com/example/repo.git", true),
+            ("https://git.launchpad.net/~example/+git/repo", true),
+            ("http://github.com/example/repo.git", false),
+            ("https://user:token@github.com/example/repo.git", false),
+            ("https://github.com/example/repo.git?token=fixture", false),
+            ("https://github.com/example/repo.git#fragment", false),
+            ("https://github.com/elsewhere/../example/repo.git", false),
+        ] {
+            let spec = spec::Remote {
+                name: "origin",
+                url: endpoint,
+                https_auth: Some(("fixture", "git-token")),
+            };
+            assert_eq!(validate_https_auth(&spec).is_ok(), valid, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn test_secret_bound_remote_rejects_rewrites_or_a_non_vault_build() {
+        let root = Scratch::new();
+        let repo = git2::Repository::init_bare(&root.0).unwrap();
+        let spec = spec::Remote {
+            name: "origin",
+            url: "https://github.com/example/repo.git",
+            https_auth: Some(("fixture", "git-token")),
+        };
+        repo.remote(spec.name, spec.url).unwrap();
+        if !cfg!(feature = "vault") {
+            let error = find_remote(&repo, &spec).err().unwrap();
+            assert!(error.message().contains("require the vault build"));
+            return;
+        }
+
+        assert!(find_remote(&repo, &spec).is_ok());
+        let mut config = repo.config().unwrap();
+        for key in ["insteadOf", "pushInsteadOf"] {
+            let key = format!("url.https://elsewhere.invalid/.{key}");
+            config.set_str(&key, "https://github.com/").unwrap();
+            let error = find_remote(&repo, &spec).err().unwrap();
+            assert_eq!(error.code(), ErrorCode::Auth);
+            config.remove(&key).unwrap();
+        }
+        repo.remote_set_pushurl(spec.name, Some("https://github.com/example/other.git"))
+            .unwrap();
+        assert!(matches!(find_remote(&repo, &spec), Err(error) if error.code() == ErrorCode::Auth));
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    #[ignore = "requires the isolated HTTPS Git fixture and synthetic Boreal token"]
+    fn test_vault_token_authenticates_fetch_and_push() {
+        use std::sync::LazyLock;
+
+        #[derive(Enum)]
+        enum VaultFixture {
+            Repo,
+        }
+
+        impl Repository for VaultFixture {
+            fn spec(&self) -> &'static spec::Repository {
+                static FIXTURE: LazyLock<spec::Repository> = LazyLock::new(|| {
+                    let url = std::env::var("CACHY_TEST_HTTPS_URL").unwrap();
+                    assert!(url.starts_with("https://127.0.0.1:"));
+                    spec::Repository {
+                        remotes: Box::leak(Box::new([spec::Remote {
+                            name: "origin",
+                            url: url.leak(),
+                            https_auth: Some(("fixture", "cachy-test-token")),
+                        }])),
+                        ..BASE
+                    }
+                });
+                &FIXTURE
+            }
+        }
+
+        let root = Scratch::new();
+        let mut manager = CacheManager::<VaultFixture>::load(&root.0, reconcile).unwrap();
+        let worktree = manager
+            .create_worktree(VaultFixture::Repo, "draft", "topic/draft", None)
+            .unwrap();
+        let checkout = git2::Repository::open(worktree.path()).unwrap();
+        let identity = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let tree = checkout
+            .find_tree(checkout.treebuilder(None).unwrap().write().unwrap())
+            .unwrap();
+        let oid = checkout
+            .commit(Some("HEAD"), &identity, &identity, "fixture", &tree, &[])
+            .unwrap();
+        manager
+            .push_worktree(VaultFixture::Repo, "draft", "origin")
+            .unwrap();
+        assert_eq!(
+            checkout
+                .config()
+                .unwrap()
+                .get_string("branch.topic/draft.remote")
+                .unwrap(),
+            "origin"
+        );
+        let tracking = "refs/remotes/origin/topic/draft";
+        checkout.find_reference(tracking).unwrap().delete().unwrap();
+        manager.refresh().unwrap();
+        assert_eq!(checkout.refname_to_id(tracking).unwrap(), oid);
+        let expected = VaultFixture::Repo.spec().remotes[0].url;
+        assert_eq!(
+            checkout.find_remote("origin").unwrap().url().unwrap(),
+            expected
+        );
+        assert!(
+            !fs::read_to_string(checkout.commondir().join("config"))
+                .unwrap()
+                .contains("fixture-test-token")
+        );
+    }
+
+    #[test]
     fn test_reconcile_updates_remotes_and_adds_then_prunes_worktree() {
         let root = Scratch::new();
         seed(&root.0, "build");
@@ -993,10 +1231,12 @@ mod tests {
                 spec::Remote {
                     name: "origin",
                     url: "file:///updated",
+                    https_auth: None,
                 },
                 spec::Remote {
                     name: "backup",
                     url: "file:///backup",
+                    https_auth: None,
                 },
             ],
             worktrees: &[CHECKOUT],
