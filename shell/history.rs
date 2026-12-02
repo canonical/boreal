@@ -103,6 +103,7 @@ fn canonical(line: &str) -> Option<String> {
             .map_or((word, None), |(flag, value)| (flag, Some(value)));
         match flag {
             "--no-ask" if attached.is_none() => {}
+            "--follow" if run && attached.is_none() => {}
             "--workflow" if run && workflow.is_none() => {
                 workflow = Some(name(attached.or_else(|| args.next())?)?);
             }
@@ -430,6 +431,10 @@ mod tests {
         let cases = [
             ("run", Some("run")),
             ("status", Some("status")),
+            (
+                "run --follow greet --id first",
+                Some("run greet --id first"),
+            ),
             (
                 "run greet/bob --id first --workflow greeting",
                 Some("run greet/bob --id first --workflow greeting"),

@@ -313,11 +313,11 @@ fn mock_dispatch(
     }
 }
 
-pub fn print_response(resp: Response, mock: bool) -> bool {
+pub fn print_response(resp: &Response, mock: bool) -> bool {
     let prefix = if mock { "[mock] " } else { "" };
     match resp {
         Response::Workers(items) => {
-            print_workers(&items, prefix);
+            print_workers(items, prefix);
             true
         }
         Response::Started {
@@ -333,7 +333,7 @@ pub fn print_response(resp: Response, mock: bool) -> bool {
             true
         }
         Response::List(items) => {
-            print_workflows(&items, prefix);
+            print_workflows(items, prefix);
             true
         }
         Response::Status(d) => {
@@ -390,7 +390,7 @@ pub fn print_response(resp: Response, mock: bool) -> bool {
             true
         }
         Response::Permissions(report) => {
-            print_permissions(&report, prefix);
+            print_permissions(report, prefix);
             true
         }
         Response::Error { message, .. } => {

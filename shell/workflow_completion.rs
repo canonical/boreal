@@ -66,7 +66,7 @@ impl Grammar for Context {
                 .map_or((word, None), |(n, v)| (n, Some(v)));
             match name {
                 "--input-json" | "--id" if value.or_else(|| args.next()).is_some() => {}
-                "--no-ask" => {}
+                "--no-ask" | "--follow" if value.is_none() => {}
                 _ if !word.starts_with('-') && selector.is_none() => selector = Some(word),
                 _ => return Vec::new(),
             }
@@ -138,6 +138,7 @@ mod tests {
             ("per", "permissions", "permissions "),
             ("run ", "greet", "run greet "),
             ("run c", "count", "run count "),
+            ("run greet --f", "--follow", "run greet --follow "),
             ("list ", "alice", "list alice "),
             ("list b", "bob", "list bob "),
             ("status run/b", "run/bob", "status run/bob "),
@@ -192,7 +193,7 @@ train-pkg:
             "alice",
         ));
         let mut custom_comp = Completer::new(custom_ctx);
-        let alias = "run train/alice --workflow train";
+        let alias = "run train/alice --follow --workflow train";
         assert!(candidate(&mut custom_comp, alias, alias.len(), "train-pkg").is_some());
         let no_positionals = "run train f";
         assert!(

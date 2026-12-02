@@ -27,6 +27,10 @@ changes pages. Field help comes from the Rust input type's doc comments.
 - Use `--input-json` to skip the form or to supply input the form cannot
   represent. Use `--no-ask` when you want missing required values to produce an
   error rather than a prompt.
+- Use `run example --id job-42 --follow` to print the workflow ID on
+  submission, wait for that run, and print its final result. This requires
+  read permission in addition to the write permission needed to start. Leaving
+  the wait with Ctrl+C does not cancel the workflow.
 
 After submission, use `list` to find executions, `status job-42` to check the
 state, `view job-42` to inspect a live run, or `result job-42` to see the output
@@ -92,8 +96,11 @@ printf '%s\n' '"reviewed"' |
 ```
 
 `--input-json -` reads from stdin, avoiding remote command-line quoting for
-the payload. `run` returns after submission, not completion. Successful command
-output goes to stdout; errors go to stderr with a nonzero exit status.
+the payload. By default, `run` returns after submission. Add `--follow` to wait
+for completion: the start message and result go to stdout, while workflow or
+follow errors go to stderr with a nonzero exit status. If the workflow ID now
+refers to a different run, `--follow` stops rather than printing that run's
+result. A failed follow does not undo a successful submission.
 
 ## History and secrets
 

@@ -22,6 +22,7 @@ pub enum Action {
         id: String,
         input: RunInput,
         owner: String,
+        follow: bool,
     },
     List {
         owner: String,
@@ -78,6 +79,7 @@ pub struct Launch {
     pub workflow: Option<String>,
     pub id: Option<String>,
     pub input_json: Option<String>,
+    pub follow: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,12 @@ impl Context {
                     .help("Workflow ID; generated when omitted"),
             )
             .arg(input_json_arg())
+            .arg(
+                Arg::new("follow")
+                    .long("follow")
+                    .action(ArgAction::SetTrue)
+                    .help("Wait for the submitted run and print its result"),
+            )
             .arg(
                 Arg::new("workflow")
                     .long("workflow")
@@ -389,6 +397,7 @@ impl Context {
                         workflow: sub.get_one::<String>("workflow").cloned(),
                         id: sub.get_one::<String>("id").cloned(),
                         input_json: sub.get_one::<String>("input-json").cloned(),
+                        follow: sub.get_flag("follow"),
                     },
                     ask,
                 )
@@ -540,6 +549,7 @@ impl Context {
             workflow: launch.workflow,
             id: launch.id.unwrap_or_else(new_id),
             input: RunInput::Json(input),
+            follow: launch.follow,
         })
     }
 }
@@ -617,6 +627,21 @@ mod tests {
         assert!(
             matches!(ctx.parse(r#"run greet --input-json '{"name":"Alice"}'"#), Ok(Some(Action::Run { id, input: RunInput::Json(_), .. })) if uuid::Uuid::parse_str(&id).is_ok())
         );
+    }
+
+    #[test]
+    fn test_follow_survives_interactive_launch_prompt() {
+        let ctx = Context::mock();
+        let Ok(Some(Action::Prompt(Missing::Run(mut launch)))) =
+            ctx.parse_interactive("run greet --follow")
+        else {
+            panic!("expected a launch prompt");
+        };
+        launch.input_json = Some(r#"{"name":"Alice"}"#.into());
+        assert!(matches!(
+            ctx.prepare_run(launch, false),
+            Ok(Action::Run { follow: true, .. })
+        ));
     }
 
     #[test]
@@ -703,6 +728,7 @@ mod tests {
                     id: "run-2".into(),
                     input: RunInput::Json(r#"{"name":"Élan"}"#.into()),
                     owner: "alice".into(),
+                    follow: false,
                 },
             ),
             (
@@ -713,16 +739,18 @@ mod tests {
                     id: "run-2".into(),
                     input: RunInput::Json(r#"{"name":"Élan"}"#.into()),
                     owner: "alice".into(),
+                    follow: false,
                 },
             ),
             (
-                r#"run greet/bob --id run-1 --input-json '{"name":"Alice Smith","wait_seconds":5}'"#,
+                r#"run greet/bob --follow --id run-1 --input-json '{"name":"Alice Smith","wait_seconds":5}'"#,
                 Action::Run {
                     worker: "greet".into(),
                     workflow: None,
                     id: "run-1".into(),
                     input: RunInput::Json(r#"{"name":"Alice Smith","wait_seconds":5}"#.into()),
                     owner: "bob".into(),
+                    follow: true,
                 },
             ),
         ];

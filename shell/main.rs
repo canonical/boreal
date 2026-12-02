@@ -1,5 +1,6 @@
 mod client;
 mod command;
+mod follow;
 mod form;
 mod history;
 mod tui;
@@ -302,11 +303,11 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
         }
         Action::Workers => {
             let resp = mode.send(&Request::Workers)?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            Ok(client::print_response(&resp, mode.is_mock()))
         }
         Action::Permissions { user } => {
             let resp = mode.send(&Request::Permissions { user: Some(user) })?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            Ok(client::print_response(&resp, mode.is_mock()))
         }
         Action::Run {
             worker,
@@ -314,6 +315,7 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
             id,
             input,
             owner,
+            follow,
         } => {
             let input = match input {
                 RunInput::Json(raw) if raw == "-" => RunInput::Json(read_stdin_json(interactive)?),
@@ -326,7 +328,19 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
                 id,
                 input,
             })?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            let ok = client::print_response(&resp, mode.is_mock());
+            if follow
+                && let Response::Started {
+                    owner,
+                    workflow_id,
+                    run_id,
+                    ..
+                } = resp
+            {
+                follow::run(mode, owner, workflow_id, &run_id, interactive)
+            } else {
+                Ok(ok)
+            }
         }
         Action::SendMessage {
             id,
@@ -350,21 +364,21 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
             match (kind, &resp) {
                 (MessageKind::Signal, Response::SignalAccepted)
                 | (MessageKind::Query | MessageKind::Update, Response::MessageResult { .. })
-                | (_, Response::Error { .. }) => Ok(client::print_response(resp, mode.is_mock())),
+                | (_, Response::Error { .. }) => Ok(client::print_response(&resp, mode.is_mock())),
                 _ => Err("unexpected broker response to send-message".into()),
             }
         }
         Action::List { owner } => {
             let resp = mode.send(&Request::List { owner })?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            Ok(client::print_response(&resp, mode.is_mock()))
         }
         Action::Status { id, owner } => {
             let resp = mode.send(&Request::Status { owner, id })?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            Ok(client::print_response(&resp, mode.is_mock()))
         }
         Action::Result { id, owner } => {
             let resp = mode.send(&Request::Result { owner, id })?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            Ok(client::print_response(&resp, mode.is_mock()))
         }
         Action::View { id, owner } => {
             let resp = mode.send(&Request::View {
@@ -376,7 +390,7 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
                     tui::run(initial, &owner, &id, mode)?;
                     Ok(true)
                 }
-                other => Ok(client::print_response(other, mode.is_mock())),
+                other => Ok(client::print_response(&other, mode.is_mock())),
             }
         }
         Action::Cancel { id, owner } => {
@@ -387,7 +401,7 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
             let detail = match prep {
                 Response::CancelPrepared(d) => d,
                 other => {
-                    return Ok(client::print_response(other, mode.is_mock()));
+                    return Ok(client::print_response(&other, mode.is_mock()));
                 }
             };
             let prompt = format!(
@@ -404,7 +418,7 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
                 id,
                 run_id: detail.run_id,
             })?;
-            Ok(client::print_response(resp, mode.is_mock()))
+            Ok(client::print_response(&resp, mode.is_mock()))
         }
     }
 }

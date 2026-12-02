@@ -496,7 +496,7 @@ def main():
 
             run_rc_pty_session("edit_mode: emacs\n", verify_offline_broker)
 
-            # 2) Mock Unix-socket broker serves prompt summary and workflow messages.
+            # 2) Mock Unix-socket broker serves prompt summaries, messages, and results.
             stop_server = threading.Event()
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
@@ -513,12 +513,23 @@ def main():
                     + (b"\x00" if payload is None else b"\x01" + wire_str(payload))
                 )
 
+            owner = wire_str(b"alice")
+            worker = wire_str(b"greet")
+            workflow_id = wire_str(b"suite/follow")
+            run_id = wire_str(b"fixture-run")
+            payload = b'{"name":"Alice"}'
+            run_req = b"\x0c" + owner + worker + workflow_id + b"\x00" + wire_str(payload)
+            result_req = b"\x05" + owner + workflow_id
+            running = b"\x05\x02" + run_id
+            result_checked = threading.Event()
             replies = {
                 b"\x09": b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01",
                 send_message_req(1, b"notify"): b"\x0c",
                 send_message_req(2, b"progress"): b"\x0d" + wire_str(b'{"done":false}'),
                 send_message_req(3, b"set_label", b'"reviewed"\n'): b"\x0d" + wire_str(b'"reviewed"'),
                 send_message_req(3, b"missing"): b"\x09\x03" + wire_str(b"handler not found"),
+                run_req: b"\x02" + owner + worker + wire_str(b"DemoWorkflow") + workflow_id + run_id,
+                result_req: running,
             }
 
             def serve_broker():
@@ -533,7 +544,10 @@ def main():
                         hdr = reader.read(4)
                         if len(hdr) == 4:
                             (plen,) = struct.unpack(">I", hdr)
-                            body = replies.get(reader.read(plen))
+                            req = reader.read(plen)
+                            body = replies.get(req)
+                            if req == result_req:
+                                result_checked.set()
                             if body is not None:
                                 conn.sendall(struct.pack(">I", len(body)) + body)
 
@@ -572,6 +586,54 @@ def main():
                     )
                     assert result.returncode != 0 and result.stdout == b"", result
                     assert error in result.stderr and b"private-value" not in result.stderr, result
+
+                run_command = f"run greet --id suite/follow --input-json '{payload.decode()}'"
+                started = b"started DemoWorkflow 'suite/follow' on alice/greet (run ID: fixture-run)\n"
+                plain = subprocess.run(
+                    [*sys.argv[1:], "-c", run_command], capture_output=True, env=env, check=True, timeout=5,
+                )
+                assert plain.stdout == started and plain.stderr == b"" and not result_checked.is_set(), plain
+
+                with subprocess.Popen(
+                    [*sys.argv[1:], "-c", f"{run_command} --follow"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                ) as follower:
+                    try:
+                        assert select.select([follower.stdout], [], [], 5)[0], "missing start acknowledgment"
+                        assert os.read(follower.stdout.fileno(), 4096) == started
+                        assert result_checked.wait(5) and follower.poll() is None
+                        replies[result_req] = b"\x05\x01" + run_id + wire_str(b"Hello Alice")
+                        stdout, stderr = follower.communicate(timeout=5)
+                        assert follower.returncode == 0 and stderr == b""
+                        assert stdout == b"completed (run ID: fixture-run):\nHello Alice\n", stdout
+                    finally:
+                        if follower.poll() is None:
+                            follower.kill()
+
+                for reply, error in [
+                    (b"\x05\x03" + run_id + wire_str(b"failed") + wire_str(b"fixture failure"), b"fixture failure"),
+                    (b"\x05\x01" + wire_str(b"different-run") + wire_str(b"wrong output"), b"different run"),
+                    (b"\x09\x01" + wire_str(b"lacks read access"), b"lacks read access"),
+                ]:
+                    replies[result_req] = reply
+                    result = subprocess.run(
+                        [*sys.argv[1:], "-c", "run greet --id suite/follow --follow --input-json -"],
+                        input=payload, capture_output=True, env=env, timeout=5,
+                    )
+                    assert result.returncode != 0 and result.stdout == started, result
+                    assert error in result.stderr and b"wrong output" not in result.stderr, result
+
+                def verify_follow_interrupt(fd, expect):
+                    expect(ok_arrow)
+                    os.write(fd, f"{run_command} --follow\r".encode())
+                    expect(started.rstrip())
+                    assert result_checked.wait(5), "did not start waiting for the result"
+                    os.write(fd, b"\x03")
+                    expect(b"stopped waiting; workflow was not cancelled", err_arrow)
+
+                replies[result_req] = running
+                result_checked.clear()
+                run_rc_pty_session("edit_mode: emacs\n", verify_follow_interrupt)
             finally:
                 stop_server.set()
                 srv.close()
@@ -583,7 +645,7 @@ def main():
             schema_yaml.chmod(0o600)
             perms_yaml.chmod(0o600)
 
-    print("PTY Starship prompt, styles, cursor, edit modes, completion, history, confirmation, messaging, and secrets: passed")
+    print("PTY prompt, editing, history, confirmation, messaging, follow, and secrets: passed")
 
 
 if __name__ == "__main__":
