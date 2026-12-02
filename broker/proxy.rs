@@ -637,7 +637,11 @@ async fn authorize_worker_request(
             if remote {
                 completion(req.task_token, RemoteTaskKind::Query, true)
             } else {
-                Ok(permit(PostTrack::None))
+                let mut permit = permit(PostTrack::None);
+                if has_lease(&req.task_token, RemoteTaskKind::Query) {
+                    permit.finish_local = Some(req.task_token);
+                }
+                Ok(permit)
             }
         }
         "RecordActivityTaskHeartbeat" => {
@@ -2347,6 +2351,55 @@ workers:
             .into(),
         );
         Catalog::from_yaml(workers, &users).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_query_completion_settles_only_the_bound_lease_and_client_messages_stay_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = Arc::new(Coordinator::open(dir.path(), false).unwrap());
+        let gate = WorkerGate {
+            binding: Arc::new(WorkerBinding {
+                owner: "alice".into(),
+                task_queue: "alice-prep".into(),
+            }),
+            upstream: Arc::new(UpstreamPool::new("unused".into())),
+            coordinator: Arc::clone(&coordinator),
+            catalog: Arc::new(cross_user_catalog()),
+            vault: Arc::new(crate::vault::Policy::default()),
+            remote: false,
+        };
+        for (token, queue) in [(1, "alice-prep"), (2, "alice-other")] {
+            coordinator.record_lease(
+                vec![token],
+                "alice",
+                queue,
+                RemoteTaskKind::Query,
+                "closed",
+                "run",
+            );
+            let body = RespondQueryTaskCompletedRequest {
+                namespace: "alice".into(),
+                task_token: vec![token],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let permit =
+                authorize_worker_request("RespondQueryTaskCompleted", &body, Some("alice"), &gate)
+                    .await
+                    .unwrap();
+            assert_eq!(permit.finish_local, (token == 1).then(|| vec![token]));
+        }
+        for method in [
+            "SignalWorkflowExecution",
+            "QueryWorkflow",
+            "UpdateWorkflowExecution",
+            "PollWorkflowExecutionUpdate",
+        ] {
+            assert!(matches!(
+                authorize_worker_request(method, &[], Some("alice"), &gate).await,
+                Err((7, _))
+            ));
+        }
     }
 
     #[tokio::test]

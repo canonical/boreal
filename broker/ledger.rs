@@ -413,7 +413,7 @@ impl Coordinator {
             return;
         }
         let mut guard = self.inner.lock().unwrap();
-        if !workflow_id.is_empty() {
+        if kind != RemoteTaskKind::Query && !workflow_id.is_empty() {
             let inserted = guard.tracked_runs.insert(TrackedKey {
                 namespace: namespace.to_owned(),
                 workflow_id: workflow_id.to_owned(),
@@ -472,7 +472,7 @@ impl Coordinator {
                 "remote task has an outstanding lease".into(),
             ));
         }
-        let inserted = guard.tracked_runs.insert(key.clone());
+        let inserted = kind != RemoteTaskKind::Query && guard.tracked_runs.insert(key.clone());
         if let Err(err) = save_ledger(&guard) {
             guard.remote_leases.remove(&lease);
             if inserted {
@@ -515,10 +515,11 @@ impl Coordinator {
         Ok(())
     }
 
-    /// True when this namespace still has a drain-tracked run or a live worker lease.
+    /// True when this namespace still has a drain-tracked run or a live non-query lease.
     ///
     /// A closed admission gate uses this so an in-flight caller can start a delegated
-    /// workflow without letting idle callers admit new work.
+    /// workflow without letting idle callers admit new work. A standalone query
+    /// can run against closed history and is not evidence of in-flight workflow work.
     pub fn namespace_has_inflight(&self, namespace: &str) -> bool {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -528,11 +529,11 @@ impl Coordinator {
         guard
             .leases
             .values()
-            .any(|lease| lease.namespace == namespace)
+            .any(|lease| lease.namespace == namespace && lease.kind != RemoteTaskKind::Query)
             || guard
                 .remote_leases
                 .iter()
-                .any(|lease| lease.namespace == namespace)
+                .any(|lease| lease.namespace == namespace && lease.kind != RemoteTaskKind::Query)
             || guard
                 .tracked_runs
                 .iter()
@@ -841,6 +842,39 @@ mod tests {
         let coord = Coordinator::open(dir.path(), true).unwrap();
         assert!(coord.begin_remote_pickup().is_ok());
         assert!(!coord.has_remote_lease(token, "alice", "alice-greet", kind));
+    }
+
+    #[tokio::test]
+    async fn test_query_leases_count_for_drain_but_not_start_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = Coordinator::open(dir.path(), true).unwrap();
+        let kind = RemoteTaskKind::Query;
+        coord.record_lease(
+            b"local".to_vec(),
+            "alice",
+            "alice-greet",
+            kind,
+            "closed",
+            "run",
+        );
+        coord
+            .record_remote_lease(
+                b"remote",
+                kind,
+                "alice-greet",
+                TrackedKey {
+                    namespace: "alice".into(),
+                    workflow_id: "closed".into(),
+                    run_id: Some("run".into()),
+                },
+            )
+            .unwrap();
+        coord.close_gate("update", "rev").await.unwrap();
+
+        assert_eq!(coord.active_lease_count(), 1);
+        assert_eq!(coord.remote_drain("update", false).unwrap().leases, 1);
+        assert!(coord.tracked_runs_snapshot().is_empty());
+        assert!(!coord.namespace_has_inflight("alice"));
     }
 
     #[tokio::test]
