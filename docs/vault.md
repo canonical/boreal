@@ -38,8 +38,11 @@ Build the vault as its own Cargo package with
 `boreal-sdk = { workspace = true, features = [ "read-secrets" ] }`. Use a
 regular worker binary that registers activities only, for example by calling
 `boreal_sdk::worker::run("vault", |queue| Ok(WorkerOptions::new(queue).register_activities(Vault).build()))`.
-Read user-managed values via `boreal_sdk::secret::read` or `read_bytes` only
-inside vault activities.
+Read user-managed values with `boreal_sdk::secret::SecretBytes::read` only
+inside vault activities. Use `expose_bytes()` or `expose_str()` to borrow the
+value without copying. The guard wipes its own buffer on drop, not any copies
+made by callers or subprocesses. The older `secret::read` and `secret::read_bytes`
+functions return unguarded values and are deprecated.
 No schema binary is needed because the shell cannot launch the vault directly.
 
 ```nix

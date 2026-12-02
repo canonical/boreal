@@ -22,8 +22,9 @@ write Temporal workflows or activities.
   `ctx.namespace()` and disable eager execution explicitly on Temporal's
   activity options builder.
 - `schema` (feature `schema`) — declares and emits a worker's launch catalog.
-- `secret::read(name)` / `secret::read_bytes(name)` (feature `read-secrets`) —
-  reads user-managed values from a dedicated [vault package](../docs/vault.md).
+- `secret::SecretBytes::read(name)` (feature `read-secrets`) — reads user-managed
+  values into a buffer that is wiped on drop, inside a dedicated
+  [vault package](../docs/vault.md).
 
 ## Artifacts
 
