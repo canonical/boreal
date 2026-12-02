@@ -35,6 +35,25 @@ managing local worktrees do not require a token. The activity registration,
 cache access, and vault egress to the configured Git hosts are deployment work
 and are not configured here.
 
+## File-based credentials
+
+For a future `rclone` vault Activity, configure a private systemd
+`RuntimeDirectory` (`0700`). Read the configured secret with the Boreal SDK and
+give `StagedSecretFile` the borrowed bytes and that runtime directory. Pass only
+the staged path to `rclone --config`, never the original Boreal secret path.
+Keep the guard alive until the process exits, including when cancelling the
+Activity. The guard removes the staged file and its sidecars; this is not
+secure erasure. The runtime directory provides cleanup on service stop after a
+crash. Changes `rclone` makes to the staged config are not saved to the vault.
+
+The guard is not wired to deployed Activities. An optional test uses `rclone`
+with a synthetic config and the local backend (no network or real secrets):
+
+```sh
+cargo test --locked --manifest-path temporal/Cargo.toml -p cachy --bin cachy \
+  test_rclone_reads_staged_config -- --ignored
+```
+
 ## Verification
 
 Run the unit tests with and without the vault feature. On Linux, the optional
