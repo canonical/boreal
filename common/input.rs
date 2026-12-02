@@ -66,6 +66,16 @@ pub fn parse(raw: &str) -> Result<Value, String> {
     })
 }
 
+pub fn validate_handler_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > 255
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("handler name must be 1–255 bytes without whitespace or control characters");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

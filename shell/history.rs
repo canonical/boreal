@@ -459,6 +459,11 @@ mod tests {
             ("permissions bob", Some("permissions bob")),
             ("secrets set api_key", Some("secrets set api_key")),
             ("secrets set api_key private-value", None),
+            ("send-message signal sample-1 notify", None),
+            (
+                r#"send-message update sample-1 set-state --input-json '"private-value"'"#,
+                None,
+            ),
             ("unknown private-value", None),
         ];
         for (line, expected) in cases {
@@ -523,6 +528,12 @@ mod tests {
         let mut first = open(&home.0, uid).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "status legacy/bob\n");
         let mut second = open(&home.0, uid).unwrap();
+        let message = first
+            .save(HistoryItem::from_command_line(
+                r#"send-message signal sample-1 notify --input-json '"private-value"'"#,
+            ))
+            .unwrap();
+        assert!(message.id.is_none());
         for i in 0..CAPACITY {
             first
                 .save(HistoryItem::from_command_line(format!(
@@ -554,6 +565,7 @@ mod tests {
         assert!(contents.starts_with("run greet --id old-1\n"));
         assert!(contents.ends_with("status new/bob\n"));
         assert!(!contents.contains("private-value"));
+        assert!(!contents.contains("send-message"));
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
         drop(reopened);
 

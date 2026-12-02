@@ -257,9 +257,12 @@ def main():
             wait_for(b"greet ", b"--input-json", b"'{ \"name\": \"Alice\", \"wait_seconds\": 5 }'")
             os.write(master, b"\r")
             wait_for(b"[mock] started DemoWorkflow", ok_arrow)
+            os.write(master, b"send-message signal sample-1 notify --input-json '\"message-history-marker\"'\r")
+            wait_for(b"send-message is unavailable in the standalone mock preview", err_arrow)
             disk_history = (tmp_path / "boreal.history").read_bytes()
             assert disk_history.splitlines()[-1] == b"run greet"
             assert b"--input-json" not in disk_history
+            assert b"send-message" not in disk_history
 
             os.write(master, b"exit\r")
             data = bytearray()
@@ -493,14 +496,32 @@ def main():
 
             run_rc_pty_session("edit_mode: emacs\n", verify_offline_broker)
 
-            # 2) Mock Unix-socket broker serves Request::Summary (tag 9) -> [ 1  2] + line-2 󰞴.
+            # 2) Mock Unix-socket broker serves prompt summary and workflow messages.
             stop_server = threading.Event()
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
             srv.listen(4)
             srv.settimeout(0.2)
 
-            def serve_summary():
+            def wire_str(value):
+                return struct.pack(">I", len(value)) + value
+
+            def send_message_req(kind, name, payload=None):
+                return (
+                    b"\x0d" + wire_str(b"alice") + wire_str(b"suite/job")
+                    + bytes([kind]) + wire_str(name)
+                    + (b"\x00" if payload is None else b"\x01" + wire_str(payload))
+                )
+
+            replies = {
+                b"\x09": b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01",
+                send_message_req(1, b"notify"): b"\x0c",
+                send_message_req(2, b"progress"): b"\x0d" + wire_str(b'{"done":false}'),
+                send_message_req(3, b"set_label", b'"reviewed"\n'): b"\x0d" + wire_str(b'"reviewed"'),
+                send_message_req(3, b"missing"): b"\x09\x03" + wire_str(b"handler not found"),
+            }
+
+            def serve_broker():
                 while not stop_server.is_set():
                     try:
                         conn, _ = srv.accept()
@@ -508,28 +529,49 @@ def main():
                         continue
                     except OSError:
                         break
-                    with conn:
-                        hdr = conn.recv(4)
+                    with conn, conn.makefile("rb") as reader:
+                        hdr = reader.read(4)
                         if len(hdr) == 4:
                             (plen,) = struct.unpack(">I", hdr)
-                            payload = conn.recv(plen)
-                            if payload == b"\x09":
-                                # Response::Summary(PromptSummary { workflows: Some({ paused: 1, running: 2 }), draining: true })
-                                body = b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01"
+                            body = replies.get(reader.read(plen))
+                            if body is not None:
                                 conn.sendall(struct.pack(">I", len(body)) + body)
 
-            thread = threading.Thread(target=serve_summary, daemon=True)
+            thread = threading.Thread(target=serve_broker, daemon=True)
             thread.start()
             try:
-                def verify_live_summary(_, expect):
+                def verify_live_summary(fd, expect):
                     expect(
                         "\x1b[36malice\x1b[0m on \x1b[35m󰇅 demo-lab\x1b[0m".encode(),
                         "\x1b[90m[\x1b[0m\x1b[94m 1\x1b[0m \x1b[92m 2\x1b[0m\x1b[90m]\x1b[0m".encode(),
                         " is \u2744\ufe0f \x1b[36munknown\x1b[0m".encode(),
                         b"\r\n" + drain_badge + b"\x1b[39m" + ok_arrow,
                     )
+                    os.write(fd, b"send-message signal suite/job/alice notify\r")
+                    expect(b"Signal accepted.", ok_arrow)
 
                 run_rc_pty_session("edit_mode: emacs\n", verify_live_summary)
+
+                for args, stdin, stdout in [
+                    ("query suite/job/alice progress", b"", b'{"done":false}\n'),
+                    ("update suite/job/alice set_label --input-json -", b'"reviewed"\n', b'"reviewed"\n'),
+                ]:
+                    result = subprocess.run(
+                        [*sys.argv[1:], "-c", f"send-message {args}"],
+                        input=stdin, capture_output=True, env=env, check=True, timeout=5,
+                    )
+                    assert result.stdout == stdout and result.stderr == b"", result
+
+                for args, stdin, error in [
+                    ("update suite/job/alice missing", b"", b"handler not found"),
+                    ("signal suite/job/alice notify --input-json -", b"private-value", b"invalid JSON input"),
+                ]:
+                    result = subprocess.run(
+                        [*sys.argv[1:], "-c", f"send-message {args}"],
+                        input=stdin, capture_output=True, env=env, timeout=5,
+                    )
+                    assert result.returncode != 0 and result.stdout == b"", result
+                    assert error in result.stderr and b"private-value" not in result.stderr, result
             finally:
                 stop_server.set()
                 srv.close()
@@ -541,7 +583,7 @@ def main():
             schema_yaml.chmod(0o600)
             perms_yaml.chmod(0o600)
 
-    print("PTY Starship prompt, styles, cursor, edit modes, completion, history, confirmation, and secrets: passed")
+    print("PTY Starship prompt, styles, cursor, edit modes, completion, history, confirmation, messaging, and secrets: passed")
 
 
 if __name__ == "__main__":

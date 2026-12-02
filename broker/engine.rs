@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boreal_common::catalog::{self, Catalog};
+use boreal_common::input;
 use boreal_common::wire::{
-    ErrorCode, PromptSummary, Request, Response, ResultOutcome, RunInput, UpdaterRequest,
-    UpdaterResponse, WorkflowCounts, WorkflowDetail, WorkflowSummary, WorkflowView,
+    ErrorCode, MessageKind, PromptSummary, Request, Response, ResultOutcome, RunInput,
+    UpdaterRequest, UpdaterResponse, WorkflowCounts, WorkflowDetail, WorkflowSummary, WorkflowView,
 };
 
 use crate::ledger::{self, Coordinator, Gate, TrackedKey};
@@ -227,6 +228,66 @@ impl<B: Backend> Engine<B> {
                     workflow_type: detail.workflow_type,
                     workflow_id: id,
                     run_id: detail.run_id,
+                })
+            }
+            Request::SendMessage {
+                owner,
+                id,
+                kind,
+                name,
+                input,
+            } => {
+                if caller != owner {
+                    return Err((
+                        ErrorCode::PermissionDenied,
+                        "only the workflow's namespace owner can send messages".into(),
+                    ));
+                }
+                catalog::validate_workflow_id(&id).map_err(map_catalog_err)?;
+                input::validate_handler_name(&name)
+                    .map_err(|error| (ErrorCode::InvalidArgument, error.into()))?;
+                if let Some(raw) = &input {
+                    input::parse(raw).map_err(|error| (ErrorCode::InvalidArgument, error))?;
+                }
+                let detail = tokio::time::timeout(Duration::from_secs(8), async {
+                    match kind {
+                        MessageKind::Query => {
+                            self.authorize_and_describe_read(caller, &owner, &id).await
+                        }
+                        MessageKind::Signal | MessageKind::Update => {
+                            self.authorize_and_describe_write(caller, &owner, &id, None)
+                                .await
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    (
+                        ErrorCode::Unavailable,
+                        "timed out resolving workflow; no message sent".into(),
+                    )
+                })??;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    self.backend.send_workflow_message(
+                        &owner,
+                        &id,
+                        &detail.run_id,
+                        kind,
+                        &name,
+                        input.as_deref(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(BackendError::Unavailable(
+                        "timed out waiting for Temporal".into(),
+                    ))
+                })
+                .map_err(|err| map_message_err(kind, err))?;
+                Ok(match result {
+                    None => Response::SignalAccepted,
+                    Some(output) => Response::MessageResult { output },
                 })
             }
             Request::Summary => {
@@ -748,6 +809,23 @@ fn map_backend_err(err: BackendError) -> (ErrorCode, String) {
     (code, err.detail())
 }
 
+fn map_message_err(kind: MessageKind, err: BackendError) -> (ErrorCode, String) {
+    let (code, message) = map_backend_err(err);
+    let mut message: String = message
+        .chars()
+        .take(1024)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if code == ErrorCode::Unavailable {
+        message.push_str(match kind {
+            MessageKind::Signal => "; the signal may still have been delivered",
+            MessageKind::Query => "",
+            MessageKind::Update => "; the update may still complete or have completed; check workflow state before retrying",
+        });
+    }
+    (code, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +841,7 @@ mod tests {
     struct MockState {
         runs: HashMap<(String, String), RawExecution>,
         inspections: HashMap<(String, String), RawInspection>,
+        messages: Vec<(MessageKind, String, String, Option<String>)>,
         descendants: HashMap<(String, String), Vec<TrackedKey>>,
         db_running: Vec<ActiveDbExecution>,
         unpaused_schedules: Vec<(String, String)>,
@@ -873,6 +952,24 @@ mod tests {
                 r.status = ExecStatus::Canceled;
             }
             Box::pin(async { Ok(()) })
+        }
+
+        fn send_workflow_message<'a>(
+            &'a self,
+            _namespace: &'a str,
+            _workflow_id: &'a str,
+            run_id: &'a str,
+            kind: MessageKind,
+            name: &'a str,
+            json: Option<&'a str>,
+        ) -> BoxFuture<'a, Option<String>> {
+            self.state.lock().unwrap().messages.push((
+                kind,
+                run_id.into(),
+                name.into(),
+                json.map(str::to_owned),
+            ));
+            Box::pin(async move { Ok((kind != MessageKind::Signal).then(|| "null".into())) })
         }
 
         fn pause_schedules_and_collect(&self) -> BoxFuture<'_, SchedulePauseOutcome> {
@@ -1243,6 +1340,126 @@ workers:
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_workflow_messages_require_owner_and_use_verified_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = Arc::new(Coordinator::open(dir.path(), false).unwrap());
+        let backend = Arc::new(MockBackend {
+            state: Mutex::new(MockState::default()),
+        });
+        let engine = Engine::new(demo_catalog(), coord, Arc::clone(&backend));
+        // Bob can start and inspect alice/greet, but only Alice can send it messages.
+        let started = engine
+            .handle_user_request(
+                "bob",
+                Request::Run {
+                    owner: "alice".into(),
+                    worker: "greet".into(),
+                    workflow: None,
+                    id: "job".into(),
+                    input: RunInput::Positional(vec!["Alice".into()]),
+                },
+            )
+            .await;
+        let Response::Started { run_id, .. } = started else {
+            panic!("expected a started run: {started:?}");
+        };
+        let message = |kind, name: &str, input: Option<&str>| Request::SendMessage {
+            owner: "alice".into(),
+            id: "job".into(),
+            kind,
+            name: name.into(),
+            input: input.map(str::to_owned),
+        };
+        for (kind, input, expected) in [
+            (MessageKind::Signal, None, Response::SignalAccepted),
+            (
+                MessageKind::Query,
+                Some("null"),
+                Response::MessageResult {
+                    output: "null".into(),
+                },
+            ),
+            (
+                MessageKind::Update,
+                Some("42"),
+                Response::MessageResult {
+                    output: "null".into(),
+                },
+            ),
+        ] {
+            let req = message(kind, "handler", input);
+            assert!(matches!(
+                engine.handle_user_request("bob", req.clone()).await,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ));
+            assert_eq!(engine.handle_user_request("alice", req).await, expected);
+        }
+        for req in [
+            message(MessageKind::Signal, "", None),
+            message(MessageKind::Update, "handler", Some("not json")),
+        ] {
+            assert!(matches!(
+                engine.handle_user_request("alice", req).await,
+                Response::Error {
+                    code: ErrorCode::InvalidArgument,
+                    ..
+                }
+            ));
+        }
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .runs
+            .get_mut(&("alice".into(), "job".into()))
+            .unwrap()
+            .workflow_type = "UnregisteredWorkflow".into();
+        assert!(matches!(
+            engine
+                .handle_user_request("alice", message(MessageKind::Query, "handler", None))
+                .await,
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+        let state = backend.state.lock().unwrap();
+        assert_eq!(
+            state.messages,
+            [
+                (MessageKind::Signal, run_id.clone(), "handler".into(), None),
+                (
+                    MessageKind::Query,
+                    run_id.clone(),
+                    "handler".into(),
+                    Some("null".into())
+                ),
+                (
+                    MessageKind::Update,
+                    run_id,
+                    "handler".into(),
+                    Some("42".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_message_timeout_distinguishes_updates_from_queries() {
+        let timeout = || BackendError::Unavailable("timed out".into());
+        let (code, message) = map_message_err(MessageKind::Update, timeout());
+        assert_eq!(code, ErrorCode::Unavailable);
+        assert!(message.contains("may still complete or have completed"));
+        assert_eq!(
+            map_message_err(MessageKind::Query, timeout()).1,
+            "timed out"
+        );
     }
 
     #[tokio::test]

@@ -21,6 +21,23 @@ impl Grammar for Context {
             return Vec::new();
         };
         match verb.as_str() {
+            "send-message" => {
+                let mut args = args
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|word| *word != "--no-ask");
+                if matches!(args.next(), Some("signal" | "query" | "update"))
+                    && args.next().is_none()
+                {
+                    return prefix
+                        .rsplit_once('/')
+                        .filter(|(id, _)| catalog::validate_workflow_id(id).is_ok())
+                        .map(|(id, _)| (format!("{id}/{}", self.caller()), None))
+                        .into_iter()
+                        .collect();
+                }
+                return Vec::new();
+            }
             "status" | "result" | "view" | "cancel"
                 if args.iter().all(|word| word == "--no-ask") =>
             {
@@ -190,6 +207,32 @@ train-pkg:
         assert!(candidate(&mut custom_comp, "list ", 5, "bob").is_none());
         assert!(candidate(&mut custom_comp, "status id/", 10, "id/bob").is_none());
         assert!(candidate(&mut custom_comp, "permissions ", 12, "bob").is_none());
+    }
+
+    #[test]
+    fn test_send_message_completes_kinds_flags_and_own_suffix_only() {
+        let mut comp = mock_completer();
+        for (line, expected) in [
+            ("send-", "send-message"),
+            ("send-message s", "signal"),
+            ("send-message q", "query"),
+            ("send-message u", "update"),
+            ("send-message signal suite/job/a", "suite/job/alice"),
+            ("send-message query job/", "job/alice"),
+            ("send-message update job handler --in", "--input-json"),
+        ] {
+            assert!(
+                candidate(&mut comp, line, line.len(), expected).is_some(),
+                "{line}"
+            );
+        }
+        for line in [
+            "send-message signal job/b",
+            "send-message query job handler/",
+            "send-message update job --input-json job/",
+        ] {
+            assert!(comp.complete(line, line.len()).is_empty(), "{line}");
+        }
     }
 
     #[test]

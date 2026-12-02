@@ -45,6 +45,32 @@ pub enum RunInput {
     Json(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    Signal,
+    Query,
+    Update,
+}
+
+impl MessageKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Signal => 1,
+            Self::Query => 2,
+            Self::Update => 3,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, Error> {
+        match tag {
+            1 => Ok(Self::Signal),
+            2 => Ok(Self::Query),
+            3 => Ok(Self::Update),
+            _ => Err(Error::Decode("invalid message kind tag")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Workers,
@@ -82,6 +108,13 @@ pub enum Request {
     View {
         owner: String,
         id: String,
+    },
+    SendMessage {
+        owner: String,
+        id: String,
+        kind: MessageKind,
+        name: String,
+        input: Option<String>,
     },
 }
 
@@ -265,6 +298,10 @@ pub enum Response {
     },
     Summary(PromptSummary),
     View(WorkflowView),
+    SignalAccepted,
+    MessageResult {
+        output: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,6 +577,20 @@ impl Request {
                 enc.str(owner);
                 enc.str(id);
             }
+            Self::SendMessage {
+                owner,
+                id,
+                kind,
+                name,
+                input,
+            } => {
+                enc.u8(13);
+                enc.str(owner);
+                enc.str(id);
+                enc.u8(kind.tag());
+                enc.str(name);
+                enc.opt_str(input.as_deref());
+            }
         }
         enc.finish()
     }
@@ -596,6 +647,13 @@ impl Request {
             10 => Self::View {
                 owner: dec.str()?,
                 id: dec.str()?,
+            },
+            13 => Self::SendMessage {
+                owner: dec.str()?,
+                id: dec.str()?,
+                kind: MessageKind::from_tag(dec.u8()?)?,
+                name: dec.str()?,
+                input: dec.opt_str()?,
             },
             _ => return Err(Error::Decode("unknown Request tag")),
         };
@@ -865,6 +923,11 @@ impl Response {
                 enc.u8(11);
                 encode_view(&mut enc, view);
             }
+            Self::SignalAccepted => enc.u8(12),
+            Self::MessageResult { output } => {
+                enc.u8(13);
+                enc.str(output);
+            }
         }
         enc.finish()
     }
@@ -961,6 +1024,8 @@ impl Response {
                 draining: dec.bool()?,
             }),
             11 => Self::View(decode_view(&mut dec)?),
+            12 => Self::SignalAccepted,
+            13 => Self::MessageResult { output: dec.str()? },
             _ => return Err(Error::Decode("unknown Response tag")),
         };
         dec.finish()?;
@@ -1243,6 +1308,35 @@ mod tests {
             detail: "waiting".into(),
         };
         assert_eq!(UpdaterResponse::decode(&uresp.encode()).unwrap(), uresp);
+    }
+
+    #[test]
+    fn test_message_frames_distinguish_omitted_input_from_json_null() {
+        for (kind, input) in [
+            (MessageKind::Signal, None),
+            (MessageKind::Query, Some("null")),
+            (MessageKind::Update, Some(r#"{"language":"French"}"#)),
+        ] {
+            let request = Request::SendMessage {
+                owner: "alice".into(),
+                id: "run-1".into(),
+                kind,
+                name: "handler".into(),
+                input: input.map(str::to_owned),
+            };
+            let mut encoded = request.encode();
+            assert_eq!(Request::decode(&encoded).unwrap(), request);
+            encoded.pop();
+            assert!(Request::decode(&encoded).is_err());
+        }
+        for response in [
+            Response::SignalAccepted,
+            Response::MessageResult {
+                output: "null".into(),
+            },
+        ] {
+            assert_eq!(Response::decode(&response.encode()).unwrap(), response);
+        }
     }
 
     #[test]

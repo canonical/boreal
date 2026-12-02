@@ -1,6 +1,6 @@
 use boreal_common::catalog::{self, Catalog};
-use boreal_common::secret;
-use boreal_common::wire::RunInput;
+use boreal_common::wire::{MessageKind, RunInput};
+use boreal_common::{input, secret};
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
@@ -41,6 +41,13 @@ pub enum Action {
     Cancel {
         id: String,
         owner: String,
+    },
+    SendMessage {
+        id: String,
+        owner: String,
+        kind: MessageKind,
+        name: String,
+        input: Option<String>,
     },
     Permissions {
         user: String,
@@ -210,12 +217,7 @@ impl Context {
                     .value_name("ID")
                     .help("Workflow ID; generated when omitted"),
             )
-            .arg(
-                Arg::new("input-json")
-                    .long("input-json")
-                    .value_name("JSON")
-                    .help("JSON input, or - to read stdin in a non-interactive command"),
-            )
+            .arg(input_json_arg())
             .arg(
                 Arg::new("workflow")
                     .long("workflow")
@@ -252,6 +254,31 @@ impl Context {
         let cancel_cmd = Command::new("cancel")
             .about("Cancel a workflow")
             .arg(execution_arg());
+
+        let message = |verb, about| {
+            Command::new(verb)
+                .about(about)
+                .arg(
+                    execution_arg()
+                        .help("Workflow ID in your account")
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("name")
+                        .value_name("NAME")
+                        .help("Workflow message name")
+                        .required(true),
+                )
+                .arg(input_json_arg().allow_hyphen_values(true).help(
+                    "One JSON argument, or - to read non-interactive stdin; omit for no arguments",
+                ))
+        };
+        let send_message_cmd = Command::new("send-message")
+            .about("Send a message to a workflow you own")
+            .subcommand_required(true)
+            .subcommand(message("signal", "Send a signal"))
+            .subcommand(message("query", "Send a query and print its result"))
+            .subcommand(message("update", "Send an update and print its result"));
 
         let mut perm_arg = Arg::new("user")
             .help("Boreal user to inspect")
@@ -300,6 +327,7 @@ impl Context {
             .subcommand(result_cmd)
             .subcommand(view_cmd)
             .subcommand(cancel_cmd)
+            .subcommand(send_message_cmd)
             .subcommand(perms_cmd)
             .subcommand(secrets_cmd)
             .subcommand(Command::new("exit").about("Exit the shell"))
@@ -329,7 +357,22 @@ impl Context {
             .try_get_matches_from_mut(
                 std::iter::once("boreal").chain(words.iter().map(String::as_str)),
             )
-            .map_err(Error::Clap)?;
+            .map_err(|err| {
+                if err.use_stderr()
+                    && words
+                        .iter()
+                        .find(|word| word.as_str() != "--no-ask")
+                        .is_some_and(|word| word == "send-message")
+                {
+                    // A grammar error can quote an unexpected token from the JSON payload.
+                    Error::Clap(clap::Error::raw(
+                        err.kind(),
+                        "invalid send-message command; use 'send-message --help'",
+                    ))
+                } else {
+                    Error::Clap(err)
+                }
+            })?;
         let ask = interactive && !matches.get_flag("no-ask");
 
         let action = match matches.subcommand() {
@@ -387,6 +430,41 @@ impl Context {
                             "specify a workflow ID"
                         },
                     )));
+                }
+            }
+            Some(("send-message", sub)) => {
+                let (verb, message) = sub.subcommand().expect("required message kind");
+                let kind = match verb {
+                    "signal" => MessageKind::Signal,
+                    "query" => MessageKind::Query,
+                    "update" => MessageKind::Update,
+                    _ => unreachable!(),
+                };
+                let selector = message
+                    .get_one::<String>("id")
+                    .expect("required workflow ID");
+                let (id, owner) = split_selector(selector).map_err(|e| invalid(&mut cmd, e))?;
+                if owner.is_some_and(|owner| owner != self.caller()) {
+                    return Err(invalid(
+                        &mut cmd,
+                        "send-message is only available for your own workflows",
+                    ));
+                }
+                catalog::validate_workflow_id(id).map_err(|e| invalid(&mut cmd, e.detail()))?;
+                let name = message
+                    .get_one::<String>("name")
+                    .expect("required message name");
+                input::validate_handler_name(name).map_err(|e| invalid(&mut cmd, e))?;
+                let input = message.get_one::<String>("input-json").cloned();
+                if let Some(raw) = input.as_deref().filter(|raw| *raw != "-") {
+                    input::parse(raw).map_err(|e| invalid(&mut cmd, e))?;
+                }
+                Action::SendMessage {
+                    id: id.to_owned(),
+                    owner: self.caller().to_owned(),
+                    kind,
+                    name: name.clone(),
+                    input,
                 }
             }
             Some(("permissions", sub)) => match sub.get_one::<String>("user").cloned() {
@@ -464,6 +542,13 @@ impl Context {
             input: RunInput::Json(input),
         })
     }
+}
+
+fn input_json_arg() -> Arg {
+    Arg::new("input-json")
+        .long("input-json")
+        .value_name("JSON")
+        .help("JSON input, or - to read stdin in a non-interactive command")
 }
 
 pub fn new_id() -> String {
@@ -654,6 +739,88 @@ mod tests {
             ctx.parse(r#"run count/bob --id run-1 --input-json '{"name":"Alice"}'"#),
             Err(Error::Clap(_))
         ));
+    }
+
+    #[test]
+    fn test_send_message_parses_both_modes_and_preserves_input() {
+        let ctx = Context::mock();
+        for (line, id, kind, name, input) in [
+            (
+                "send-message signal job notify",
+                "job",
+                MessageKind::Signal,
+                "notify",
+                None,
+            ),
+            (
+                "send-message query suite/job/alice current_state --input-json -",
+                "suite/job",
+                MessageKind::Query,
+                "current_state",
+                Some("-"),
+            ),
+            (
+                "send-message update job setLabel --input-json '[1, 2]'",
+                "job",
+                MessageKind::Update,
+                "setLabel",
+                Some("[1, 2]"),
+            ),
+            (
+                "send-message signal job notify --input-json -1e-2",
+                "job",
+                MessageKind::Signal,
+                "notify",
+                Some("-1e-2"),
+            ),
+            (
+                "send-message update job setLabel --input-json null",
+                "job",
+                MessageKind::Update,
+                "setLabel",
+                Some("null"),
+            ),
+        ] {
+            let expected = Action::SendMessage {
+                id: id.into(),
+                owner: "alice".into(),
+                kind,
+                name: name.into(),
+                input: input.map(str::to_owned),
+            };
+            for parsed in [ctx.parse(line), ctx.parse_interactive(line)] {
+                assert!(
+                    matches!(parsed, Ok(Some(action)) if action == expected),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_send_message_rejects_bad_commands_without_echoing_input() {
+        let ctx = Context::mock();
+        for line in [
+            "send-message",
+            "send-message signal",
+            "send-message signal job",
+            "send-message query job/bob current_state",
+            "send-message signal job/ notify",
+            "send-message query temporal-sys-forbidden current_state",
+            "send-message update job ' '",
+            "send-message update job 'private-value extra'",
+            "send-message signal job notify --input-json 'private-value'",
+            "send-message signal job notify --input-json {} private-value",
+            "--no-ask send-message signal job notify --input-json {} private-value",
+            "send-message signal job notify --input-json null --input-json private-value",
+        ] {
+            for parsed in [ctx.parse(line), ctx.parse_interactive(line)] {
+                let Err(Error::Clap(err)) = parsed else {
+                    panic!("expected a validation or grammar error for {line}")
+                };
+                assert!(!err.to_string().contains("private-value"), "{err}");
+            }
+        }
     }
 
     #[test]

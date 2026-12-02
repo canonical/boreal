@@ -46,8 +46,10 @@ of the Boreal input does not affect that downstream identity.
     Every request is authenticated using kernel `SO_PEERCRED` (`UID -> passwd`),
     never a caller-supplied username. Before acting on an existing execution,
     `boreal-broker` describes the workflow, resolves its task queue back to the
-    configured worker, verifies `workflow` matches the registered schema,
-    and pins `run_id` across `cancel`.
+    configured worker and verifies `workflow` matches the registered schema.
+    `cancel` and `send-message` target the verified `run_id`, not whoever next
+    uses the same workflow ID. Only the authenticated namespace owner can send
+    messages; delegated `read` and `write` grants do not permit it.
   - `/run/boreal/updater.sock` (`0600 root:root`, verified `SO_PEERCRED` UID `0`)
     for `boreal-updater`.
   - Per-worker loopback listeners inside each worker network namespace.
@@ -68,7 +70,10 @@ of the Boreal input does not affect that downstream identity.
   namespace. Caller identity is the per-worker listener binding, never the
   `temporal-namespace` header or request namespace.
   Cross-namespace child-workflow commands, external signals, and external
-  cancels stay denied. Permitted starts are recorded for updater drain; a closed
+  cancels stay denied. The worker gate does not expose client messaging RPCs;
+  query task completion is a worker response, not permission to issue a query.
+  Standalone query leases count toward drain but cannot qualify a worker to
+  admit new workflow starts. Permitted starts are recorded for updater drain; a closed
   admission gate still accepts one only when that caller namespace already has
   in-flight tracked work or a live worker lease. An unpaused schedule create or
   update, an unpause, a trigger, and a backfill are rejected while the gate is
@@ -91,19 +96,19 @@ regular file, `O_NOFOLLOW`, provisioned from `boreal.users.<name>.editMode` as
 `emacs`, `vi`, or `helix` with `emacs` fallback), render a two-line
 Starship-style prompt (`<user> on 󰇅 <host> [ <paused>  <running>] is ❄️ <deployment>`,
 with a line-2 red `󰞴` drain badge and modal `❯`/`❮` indicators), and expose
-dynamic `clap` / `reedline` commands (`workers`, `run`, `list`, `status`,
-`result`, `view`, `cancel`, `permissions`, `secrets`, `help`, `exit`), an
+  dynamic `clap` / `reedline` commands (`workers`, `run`, `list`, `status`,
+  `result`, `view`, `cancel`, `send-message`, `permissions`, `secrets`, `help`, `exit`), an
 alternate-screen `view` TUI for live step/event inspection, and
-permission-filtered completions. Non-interactive SSH accepts `run`, `list`,
-`status`, `result`, and `secrets set <name>` without prompting.
+  permission-filtered completions. Non-interactive SSH accepts `run`, `list`,
+  `status`, `result`, `send-message`, and `secrets set <name>` without prompting.
 
 Secrets live in `~/.config/boreal/secrets/<name>` (`0700` directory, `0600`
 regular files, `O_NOFOLLOW`) and are written via non-echo TTY prompt or stdin
 redirection (`ssh <user>@<host> "secrets set <name>" < file`). For an opted-in
 user, only their [central vault](vault.md) uses the `read-secrets` feature to read
 values locally. Ordinary central workers for that user run with separate UIDs.
-Workflow inputs, results, errors, heartbeats, and logs must never contain secret
-values.
+Workflow inputs, messages, results, errors, heartbeats, and logs must never
+contain secret values.
 
 ## Restricted administration and gated updates
 

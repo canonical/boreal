@@ -6,17 +6,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use temporalio_common::protos::temporal::api::{
     common::v1::{Payload, Payloads, WorkflowExecution, WorkflowType},
-    enums::v1::{HistoryEventFilterType, TaskQueueKind, WorkflowExecutionStatus},
+    enums::v1::{
+        HistoryEventFilterType, QueryRejectCondition, TaskQueueKind,
+        UpdateWorkflowExecutionLifecycleStage, WorkflowExecutionStatus,
+    },
     failure::v1::Failure,
     history::v1::{HistoryEvent, history_event::Attributes as EventAttrs},
+    query::v1::WorkflowQuery,
     schedule::v1::SchedulePatch,
     taskqueue::v1::TaskQueue,
+    update::v1 as update,
     workflow::v1::{PendingActivityInfo, WorkflowExecutionInfo},
     workflowservice::v1::{
         DescribeScheduleRequest, DescribeWorkflowExecutionRequest,
         GetWorkflowExecutionHistoryRequest, ListNamespacesRequest, ListSchedulesRequest,
-        ListWorkflowExecutionsRequest, PatchScheduleRequest, RequestCancelWorkflowExecutionRequest,
-        StartWorkflowExecutionRequest, workflow_service_client::WorkflowServiceClient,
+        ListWorkflowExecutionsRequest, PatchScheduleRequest, PollWorkflowExecutionUpdateRequest,
+        QueryWorkflowRequest, RequestCancelWorkflowExecutionRequest,
+        SignalWorkflowExecutionRequest, StartWorkflowExecutionRequest,
+        UpdateWorkflowExecutionRequest, workflow_service_client::WorkflowServiceClient,
     },
 };
 use tonic::{
@@ -25,7 +32,9 @@ use tonic::{
 };
 use uuid::Uuid;
 
-use boreal_common::wire::{self, StepState, WorkflowCounts, WorkflowEvent, WorkflowStep};
+use boreal_common::wire::{
+    self, MessageKind, StepState, WorkflowCounts, WorkflowEvent, WorkflowStep,
+};
 
 use crate::ledger::TrackedKey;
 use crate::pg::{self, ActiveDbExecution};
@@ -200,6 +209,16 @@ pub trait Backend: Send + Sync {
         workflow_id: &'a str,
         run_id: &'a str,
     ) -> BoxFuture<'a, ()>;
+
+    fn send_workflow_message<'a>(
+        &'a self,
+        namespace: &'a str,
+        workflow_id: &'a str,
+        run_id: &'a str,
+        kind: MessageKind,
+        name: &'a str,
+        json: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<String>>;
 
     fn pause_schedules_and_collect(&self) -> BoxFuture<'_, SchedulePauseOutcome>;
 
@@ -386,6 +405,131 @@ fn decode_payloads(payloads: Option<Payloads>) -> String {
     parts.join("\n")
 }
 
+fn json_argument(raw: &str) -> Payloads {
+    Payloads {
+        payloads: vec![Payload {
+            metadata: HashMap::from([("encoding".into(), b"json/plain".to_vec())]),
+            data: raw.as_bytes().to_vec(),
+            external_payloads: Vec::new(),
+        }],
+    }
+}
+
+fn decode_message_result(payloads: Option<Payloads>) -> Result<String, BackendError> {
+    let mut payloads = payloads.unwrap_or_default().payloads.into_iter();
+    let Some(payload) = payloads.next() else {
+        return Ok("null".into());
+    };
+    if payloads.next().is_some() {
+        return Err(BackendError::Internal(
+            "expected a single result payload".into(),
+        ));
+    }
+    let encoding = payload.metadata.get("encoding").map(Vec::as_slice);
+    if encoding == Some(b"binary/null")
+        && payload.data.is_empty()
+        && payload.external_payloads.is_empty()
+    {
+        return Ok("null".into());
+    }
+    if encoding != Some(b"json/plain") || !payload.external_payloads.is_empty() {
+        return Err(BackendError::Internal(
+            "unsupported message result encoding".into(),
+        ));
+    }
+    // Reserve room for the response tag and length prefix in the IPC frame.
+    if payload.data.len() > wire::MAX_FRAME_BYTES - 5 {
+        return Err(BackendError::Internal(
+            "message result exceeds the IPC size limit".into(),
+        ));
+    }
+    let json = String::from_utf8(payload.data)
+        .map_err(|_| BackendError::Internal("message result is not valid UTF-8".into()))?;
+    serde_json::from_str::<serde::de::IgnoredAny>(&json)
+        .map_err(|_| BackendError::Internal("message result is not valid JSON".into()))?;
+    Ok(json)
+}
+
+async fn execute_workflow_update(
+    client: &mut WorkflowServiceClient<Channel>,
+    namespace: &str,
+    execution: WorkflowExecution,
+    name: &str,
+    args: Option<Payloads>,
+) -> Result<String, BackendError> {
+    use UpdateWorkflowExecutionLifecycleStage::{Accepted, Completed};
+
+    let update_id = Uuid::new_v4().to_string();
+    let wait_policy = Some(update::WaitPolicy {
+        lifecycle_stage: Completed.into(),
+    });
+    let request = UpdateWorkflowExecutionRequest {
+        namespace: namespace.into(),
+        workflow_execution: Some(execution.clone()),
+        wait_policy,
+        request: Some(update::Request {
+            meta: Some(update::Meta {
+                update_id: update_id.clone(),
+                identity: "boreal-broker".into(),
+            }),
+            input: Some(update::Input {
+                name: name.into(),
+                args,
+                header: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let outcome = loop {
+        let response = client
+            .update_workflow_execution(request.clone())
+            .await
+            .map_err(BackendError::from_status)?
+            .into_inner();
+        if let Some(outcome) = response.outcome {
+            break outcome;
+        }
+        // A server-side long poll can finish before the requested stage. Keep
+        // the same update ID and switch to polling once it's been accepted.
+        if response.stage >= Accepted as i32 {
+            let poll = PollWorkflowExecutionUpdateRequest {
+                namespace: namespace.into(),
+                update_ref: Some(update::UpdateRef {
+                    workflow_execution: Some(execution),
+                    update_id,
+                }),
+                identity: "boreal-broker".into(),
+                wait_policy,
+            };
+            break loop {
+                let response = client
+                    .poll_workflow_execution_update(poll.clone())
+                    .await
+                    .map_err(BackendError::from_status)?
+                    .into_inner();
+                if let Some(outcome) = response.outcome {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    match outcome.value {
+        Some(update::outcome::Value::Success(payloads)) => decode_message_result(Some(payloads)),
+        Some(update::outcome::Value::Failure(failure)) => {
+            Err(BackendError::InvalidArgument(format!(
+                "workflow update failed: {}",
+                format_failure_chain(Some(failure))
+            )))
+        }
+        None => Err(BackendError::Internal(
+            "workflow update returned no outcome".into(),
+        )),
+    }
+}
+
 fn format_failure_chain(failure: Option<Failure>) -> String {
     let mut parts = Vec::new();
     let mut cur = failure.map(Box::new);
@@ -413,13 +557,6 @@ impl Backend for LiveBackend {
     ) -> BoxFuture<'a, String> {
         Box::pin(async move {
             let mut client = self.client().await?;
-            let mut metadata = HashMap::new();
-            metadata.insert("encoding".to_owned(), b"json/plain".to_vec());
-            let payload = Payload {
-                metadata,
-                data: json_payload.as_bytes().to_vec(),
-                external_payloads: Vec::new(),
-            };
             let resp = client
                 .start_workflow_execution(StartWorkflowExecutionRequest {
                     namespace: namespace.to_owned(),
@@ -432,9 +569,7 @@ impl Backend for LiveBackend {
                         kind: TaskQueueKind::Normal as i32,
                         normal_name: String::new(),
                     }),
-                    input: Some(Payloads {
-                        payloads: vec![payload],
-                    }),
+                    input: Some(json_argument(json_payload)),
                     identity: "boreal-broker".into(),
                     request_id: Uuid::new_v4().to_string(),
                     ..Default::default()
@@ -677,6 +812,69 @@ impl Backend for LiveBackend {
                 .await
                 .map_err(BackendError::from_status)?;
             Ok(())
+        })
+    }
+
+    fn send_workflow_message<'a>(
+        &'a self,
+        namespace: &'a str,
+        workflow_id: &'a str,
+        run_id: &'a str,
+        kind: MessageKind,
+        name: &'a str,
+        json: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut client = self.client().await?;
+            let execution = WorkflowExecution {
+                workflow_id: workflow_id.into(),
+                run_id: run_id.into(),
+            };
+            let args = json.map(json_argument);
+            match kind {
+                MessageKind::Signal => {
+                    client
+                        .signal_workflow_execution(SignalWorkflowExecutionRequest {
+                            namespace: namespace.into(),
+                            workflow_execution: Some(execution),
+                            signal_name: name.into(),
+                            input: args,
+                            identity: "boreal-broker".into(),
+                            request_id: Uuid::new_v4().to_string(),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(BackendError::from_status)?;
+                    Ok(None)
+                }
+                MessageKind::Query => {
+                    let response = client
+                        .query_workflow(QueryWorkflowRequest {
+                            namespace: namespace.into(),
+                            execution: Some(execution),
+                            query: Some(WorkflowQuery {
+                                query_type: name.into(),
+                                query_args: args,
+                                header: None,
+                            }),
+                            query_reject_condition: QueryRejectCondition::None.into(),
+                        })
+                        .await
+                        .map_err(BackendError::from_status)?
+                        .into_inner();
+                    if response.query_rejected.is_some() {
+                        return Err(BackendError::InvalidArgument(
+                            "workflow query was rejected".into(),
+                        ));
+                    }
+                    decode_message_result(response.query_result).map(Some)
+                }
+                MessageKind::Update => {
+                    execute_workflow_update(&mut client, namespace, execution, name, args)
+                        .await
+                        .map(Some)
+                }
+            }
         })
     }
 
@@ -1524,5 +1722,48 @@ fn build_inspection(
         steps,
         events,
         outcome,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_message_results_preserve_json_and_reject_unsupported_payloads() {
+        for raw in [
+            r#""a quoted string""#,
+            r#"{"amount":18446744073709551615}"#,
+            "null",
+        ] {
+            assert_eq!(
+                decode_message_result(Some(json_argument(raw))).unwrap(),
+                raw
+            );
+        }
+        let null = Payloads {
+            payloads: vec![Payload {
+                metadata: HashMap::from([("encoding".into(), b"binary/null".to_vec())]),
+                ..Default::default()
+            }],
+        };
+        assert_eq!(decode_message_result(Some(null)).unwrap(), "null");
+        assert_eq!(decode_message_result(None).unwrap(), "null");
+
+        let mut multiple = json_argument("42");
+        multiple.payloads.push(Payload::default());
+        for invalid in [
+            multiple,
+            json_argument("false false"),
+            json_argument(&" ".repeat(wire::MAX_FRAME_BYTES)),
+            Payloads {
+                payloads: vec![Payload::default()],
+            },
+        ] {
+            assert!(matches!(
+                decode_message_result(Some(invalid)),
+                Err(BackendError::Internal(_))
+            ));
+        }
     }
 }

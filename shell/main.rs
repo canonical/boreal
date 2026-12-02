@@ -17,7 +17,7 @@ use boreal_common::catalog::{self, Catalog, DEFAULT_ETC_DIR};
 use boreal_common::input;
 use boreal_common::os;
 use boreal_common::secret::{self, MAX_SECRET_BYTES, Store};
-use boreal_common::wire::{BROKER_SOCKET, Request, Response, RunInput};
+use boreal_common::wire::{BROKER_SOCKET, MessageKind, Request, Response, RunInput};
 use boreal_shell::terminal::{self, Host, Invocation, Session, Submission, is_ssh_session};
 
 use crate::client::Mode;
@@ -97,12 +97,11 @@ fn parse_ssh_command(raw_cmd: &str) -> Result<ScriptCommand, String> {
             secret::validate_name(name).map_err(|e| e.detail())?;
             Ok(ScriptCommand::SetSecret(name.clone()))
         }
-        [cmd, ..] if matches!(cmd.as_str(), "run" | "list" | "status" | "result") => {
+        [cmd, ..] if matches!(cmd.as_str(), "run" | "list" | "status" | "result" | "send-message") => {
             Ok(ScriptCommand::Workflow(words))
         }
         _ => Err(
-            "unsupported SSH command; use run, list, status, result, or 'secrets set <name>'"
-                .into(),
+            "unsupported SSH command; use run, list, status, result, send-message, or 'secrets set <name>'".into(),
         ),
     }
 }
@@ -279,6 +278,21 @@ fn handle_secret_action(action: SecretAction, store: &Store) -> Result<(), Strin
     }
 }
 
+fn read_stdin_json(interactive: bool) -> Result<String, String> {
+    if interactive || io::stdin().is_terminal() {
+        return Err(
+            "--input-json - reads piped stdin; use non-interactive SSH without a PTY".into(),
+        );
+    }
+    let mut raw = String::new();
+    io::stdin()
+        .take((input::MAX_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read JSON from stdin: {e}"))?;
+    input::parse(&raw)?;
+    Ok(raw)
+}
+
 fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool, String> {
     match action {
         Action::Exit => Ok(true),
@@ -302,18 +316,7 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
             owner,
         } => {
             let input = match input {
-                RunInput::Json(raw) if raw == "-" => {
-                    if interactive || io::stdin().is_terminal() {
-                        return Err("--input-json - reads piped stdin; use non-interactive SSH without a PTY".into());
-                    }
-                    let mut raw = String::new();
-                    io::stdin()
-                        .take((input::MAX_BYTES + 1) as u64)
-                        .read_to_string(&mut raw)
-                        .map_err(|e| format!("read JSON from stdin: {e}"))?;
-                    input::parse(&raw)?;
-                    RunInput::Json(raw)
-                }
+                RunInput::Json(raw) if raw == "-" => RunInput::Json(read_stdin_json(interactive)?),
                 other => other,
             };
             let resp = mode.send(&Request::Run {
@@ -324,6 +327,32 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
                 input,
             })?;
             Ok(client::print_response(resp, mode.is_mock()))
+        }
+        Action::SendMessage {
+            id,
+            owner,
+            kind,
+            name,
+            input,
+        } => {
+            let input = match input {
+                Some(raw) if raw == "-" => Some(read_stdin_json(interactive)?),
+                other => other,
+            };
+            let resp = mode
+                .send(&Request::SendMessage { owner, id, kind, name, input })
+                .map_err(|error| match kind {
+                    MessageKind::Query => error,
+                    MessageKind::Signal | MessageKind::Update => format!(
+                        "{error}; the message may have been accepted; check workflow state before retrying"
+                    ),
+                })?;
+            match (kind, &resp) {
+                (MessageKind::Signal, Response::SignalAccepted)
+                | (MessageKind::Query | MessageKind::Update, Response::MessageResult { .. })
+                | (_, Response::Error { .. }) => Ok(client::print_response(resp, mode.is_mock())),
+                _ => Err("unexpected broker response to send-message".into()),
+            }
         }
         Action::List { owner } => {
             let resp = mode.send(&Request::List { owner })?;
@@ -625,6 +654,10 @@ mod tests {
         );
         assert!(matches!(
             parse_ssh_command("run demo --id demo-0 --input-json -"),
+            Ok(ScriptCommand::Workflow(_))
+        ));
+        assert!(matches!(
+            parse_ssh_command("send-message query demo-0 current_state --input-json -"),
             Ok(ScriptCommand::Workflow(_))
         ));
         for rejected in [

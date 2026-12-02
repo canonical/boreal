@@ -39,6 +39,40 @@ append `/bob` to its ID, as in `result job-42/bob`. The final slash separates
 the owner, so if an ID contains a slash, always append the owner explicitly:
 `result suite/job-42/alice` looks up the ID `suite/job-42` in Alice's account.
 
+## Send a message to a workflow
+
+Use the workflow's Temporal signal, query, or update handler by name. For
+example, if a workflow exposes handlers named `resume`, `progress`, and
+`set-label`:
+
+```text
+send-message signal job-42 resume
+send-message query job-42 progress
+send-message update job-42 set-label --input-json '"reviewed"'
+```
+
+The syntax is `send-message signal|query|update ID[/OWNER] NAME [--input-json JSON|-]`.
+You can only send messages to workflows in your own account, even if you have
+read or write access to another account's workflows. As with `result`, append
+your own `/OWNER` suffix explicitly if the ID itself contains a slash.
+
+Use handler names documented by your lab; Boreal does not discover names or
+prompt for arguments. Omitting `--input-json` passes no arguments. Supplying
+it passes exactly one JSON value as one argument; an array is one argument,
+and `null` is different from omitting the option.
+Messaging uses Temporal's standard JSON payload encoding; custom codecs and
+binary payloads are not supported.
+
+`Signal accepted.` means Temporal accepted the signal, not that the workflow
+handled it. A query reads workflow state and prints JSON. An update can change
+state and prints the handler's result as JSON. The broker allows up to 8 seconds
+to resolve the workflow and then up to 15 seconds for Temporal to respond. If
+a signal or update times out after dispatch or the connection drops, it may
+still have been accepted or applied. Do not blindly retry; check workflow state
+or use a handler designed to tolerate retries.
+
+The standalone mock preview does not support messaging.
+
 ## Run from a script
 
 Use non-interactive SSH without a pseudo-terminal. It does not prompt:
@@ -50,6 +84,13 @@ ssh -T alice@lab.example 'status job-42'
 ssh -T alice@lab.example 'result job-42'
 ```
 
+You can also send a workflow message from a script:
+
+```sh
+printf '%s\n' '"reviewed"' |
+  ssh -T alice@lab.example 'send-message update job-42 set-label --input-json -'
+```
+
 `--input-json -` reads from stdin, avoiding remote command-line quoting for
 the payload. `run` returns after submission, not completion. Successful command
 output goes to stdout; errors go to stderr with a nonzero exit status.
@@ -59,8 +100,10 @@ output goes to stdout; errors go to stderr with a nonzero exit status.
 In a deployed lab, `~/boreal.history` keeps up to 2,000 interactive command
 selectors, not workflow inputs or scripted invocations. Up Arrow can recall
 an exact `run` line (up to 16 KiB) during the same session. After reconnecting,
-only the selectors remain.
+only the selectors remain. `send-message` commands are not saved to Boreal
+history.
 
-Never put secrets in workflow inputs or results: Temporal retains that data.
+Never put secrets in workflow inputs, results, or messages, including message
+responses. Temporal can retain workflow data, and command lines can be logged.
 Use `secrets set NAME` at the Boreal prompt to enter a value without echo, or
 follow the [SSH secret provisioning example](host.md#user-secrets-and-restricted-administration).

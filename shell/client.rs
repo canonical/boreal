@@ -215,6 +215,10 @@ fn mock_dispatch(
                 run_id: run_id.clone(),
             }
         }
+        Request::SendMessage { .. } => Response::Error {
+            code: wire::ErrorCode::Unavailable,
+            message: "send-message is unavailable in the standalone mock preview".into(),
+        },
         Request::Summary => {
             let count = running
                 .lock()
@@ -364,6 +368,14 @@ pub fn print_response(resp: Response, mock: bool) -> bool {
                 false
             }
         },
+        Response::SignalAccepted => {
+            println!("Signal accepted.");
+            true
+        }
+        Response::MessageResult { output } => {
+            println!("{output}");
+            true
+        }
         Response::CancelPrepared(_) => true,
         Response::Cancelled {
             owner,
