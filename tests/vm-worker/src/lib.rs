@@ -11,6 +11,8 @@ use temporalio_sdk::{
 };
 use validator::Validate;
 
+pub mod messages;
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Validate)]
 pub struct DemoInput {
     /// Recipient name

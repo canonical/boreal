@@ -188,7 +188,7 @@ for path in protected:
 
 
 def test_host_and_worker_isolation(temporal_cli: str) -> None:
-    print("[vm-suite] 1/4 verifying host & worker isolation boundaries...")
+    print("[vm-suite] 1/5 verifying host & worker isolation boundaries...")
     for user in ["alice", "bob", "carol", "admin"]:
         res = run_as_user(user, HOST_ISOLATION_PROBE)
         assert res.returncode == 0, f"host isolation failed for {user}: {res.stderr}"
@@ -318,7 +318,7 @@ assert libc.ptrace(16, {worker_pid}, 0, 0) == -1, "same-UID ptrace unexpectedly 
 
 
 def test_ssh_shell_permissions_secrets_and_recovery() -> None:
-    print("[vm-suite] 2/4 verifying SSH restrictions, boreal-shell PTY, secrets, & recovery...")
+    print("[vm-suite] 2/5 verifying SSH restrictions, boreal-shell PTY, secrets, & recovery...")
     for user in ["alice", "admin"]:
         for bad_cmd in ["id", "/bin/sh", "workers", "secrets set tok inline_leak"]:
             res = subprocess.run(ssh_cmd(user, bad_cmd), input=b"x", capture_output=True)
@@ -513,7 +513,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
     finally:
         carol.close()
 
-    # Cancel slow-count-1 as alice so the host is clean before Suite D
+    # Cancel slow-count-1 as alice so the host is clean before the drain test.
     alice_clean = SshPtySession("alice")
     try:
         alice_clean.wait_for(b"Boreal lab shell (alice)")
@@ -531,8 +531,91 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
         alice_clean.close()
 
 
+def test_workflow_messages() -> None:
+    print("[vm-suite] 3/5 verifying workflow messages over SSH...")
+
+    def ssh(user: str, *args: str, stdin: str = "", error: str | None = None) -> str:
+        res = subprocess.run(
+            ssh_cmd(user, "-T", shlex.join(args)),
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if error is None:
+            assert res.returncode == 0, res
+        else:
+            assert res.returncode != 0 and re.search(error, res.stderr), res
+            assert not res.stdout, res
+        return res.stdout
+
+    workflow_id = "messages-1"
+    target = f"{workflow_id}/alice"
+    initial = {"label": "initial", "count": 1}
+    updated = {"label": "updated", "count": 7}
+    finish = ("send-message", "signal", workflow_id, "finish", "--input-json")
+
+    # Sending a message must not start a workflow.
+    ssh("alice", *finish, json.dumps("not started"), error="not found|does not exist")
+
+    # Bob has ordinary write access and starts this run. Carol has ordinary read access.
+    started = ssh(
+        "bob", "run", "messages/alice", "--id", workflow_id, "--input-json", json.dumps(initial)
+    )
+    assert f"started MessageWorkflow '{workflow_id}' on alice/messages" in started, started
+    status = ssh("carol", "status", target)
+    assert "status:      running" in status, status
+
+    snapshot = ("send-message", "query", workflow_id, "snapshot")
+    assert json.loads(ssh("alice", *snapshot)) == initial
+    rejected_state = json.dumps({"label": "denied", "count": 99})
+    for user in ["bob", "carol"]:
+        for kind, name, args in [
+            ("query", "snapshot", []),
+            ("update", "replace", ["--input-json", rejected_state]),
+            ("signal", "finish", ["--input-json", json.dumps("denied")]),
+        ]:
+            ssh(
+                user, "send-message", kind, target, name, *args,
+                error="namespace owner|own workflows",
+            )
+
+    replace = ("send-message", "update", target, "replace", "--input-json")
+    response = ssh("alice", *replace, "-", stdin=json.dumps(updated) + "\n")
+    assert json.loads(response) == ["updated", 7], response
+    ssh(
+        "alice",
+        *replace,
+        json.dumps({"label": "", "count": 99}),
+        error="message label must not be empty",
+    )
+    assert json.loads(ssh("alice", *snapshot)) == updated
+
+    # Exercise the interactive command separately from the no-PTY path.
+    alice = SshPtySession("alice")
+    try:
+        alice.wait_for(b"Boreal lab shell (alice)")
+        alice.send((shlex.join(snapshot) + "\r").encode())
+        alice.wait_for(b'"updated"', b'"count"')
+    finally:
+        alice.close()
+
+    # Acknowledgement is not delivery; wait for the signal's payload in the result.
+    suffix = "done ✓"
+    ack = ssh("alice", *finish, json.dumps(suffix, ensure_ascii=False))
+    assert ack == "Signal accepted.\n", ack
+    for _ in range(30):
+        result = ssh("alice", "result", workflow_id)
+        if result.startswith("completed (run ID:"):
+            assert f"Message fixture completed: updated (7) / {suffix}" in result, result
+            break
+        time.sleep(0.25)
+    else:
+        raise AssertionError(f"{workflow_id} did not complete after the signal: {result}")
+
+
 def test_restricted_admin_and_bypass_resistance() -> None:
-    print("[vm-suite] 3/4 verifying restricted admin interface & bypass resistance...")
+    print("[vm-suite] 4/5 verifying restricted admin interface & bypass resistance...")
     release = "is ❄️ v1.2.3".encode()
     alice = SshPtySession("alice")
     try:
@@ -743,7 +826,7 @@ def start_https_git_repo() -> tuple[str, str, http.server.ThreadingHTTPServer]:
 
 
 def test_safe_updates_drain_switch_and_recovery(temporal_cli: str) -> None:
-    print("[vm-suite] 4/4 verifying /etc/nixos sync, drain barrier, switch, & recovery...")
+    print("[vm-suite] 5/5 verifying /etc/nixos sync, drain barrier, switch, & recovery...")
     rev_v1, rev_v2, httpd = start_https_git_repo()
     try:
         assert (
@@ -982,9 +1065,10 @@ def main() -> None:
     setup_ssh_keys()
     test_host_and_worker_isolation(temporal_cli)
     test_ssh_shell_permissions_secrets_and_recovery()
+    test_workflow_messages()
     test_restricted_admin_and_bypass_resistance()
     test_safe_updates_drain_switch_and_recovery(temporal_cli)
-    print("[vm-suite] all isolation, shell, admin, and update checks passed!")
+    print("[vm-suite] all isolation, shell, messaging, admin, and update checks passed!")
 
 
 if __name__ == "__main__":

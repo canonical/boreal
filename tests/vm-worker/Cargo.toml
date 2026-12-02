@@ -25,6 +25,10 @@ name = "count"
 path = "src/bin/count.rs"
 
 [[bin]]
+name = "messages"
+path = "src/bin/messages.rs"
+
+[[bin]]
 name = "schema"
 path = "src/bin/schema.rs"
 

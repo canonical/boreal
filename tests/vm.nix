@@ -13,6 +13,7 @@ let
       "greet"
       "greet-schedule"
       "count"
+      "messages"
       "schema"
     ];
   };
@@ -100,6 +101,13 @@ pkgs.testers.runNixOSTest {
                 package = labWorker.count;
                 permissions.read = [ "bob" ];
               };
+              messages = {
+                package = labWorker.messages;
+                permissions = {
+                  read = [ "carol" ];
+                  write = [ "bob" ];
+                };
+              };
             };
           };
           bob = {
@@ -134,6 +142,7 @@ pkgs.testers.runNixOSTest {
         "boreal-worker-alice-vault.service",
         "boreal-schedule-alice-greet.service",
         "boreal-worker-alice-count.service",
+        "boreal-worker-alice-messages.service",
         "boreal-worker-bob-greet.service",
         "boreal-worker-bob-count.service",
         "sshd.service",
