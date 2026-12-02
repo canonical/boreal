@@ -9,7 +9,7 @@ use std::{
 use enum_map::{Enum, EnumMap};
 use git2::{Error, ErrorClass, ErrorCode};
 
-mod spec {
+pub mod spec {
     pub struct Remote {
         pub name: &'static str,
         pub url: &'static str,
@@ -24,6 +24,16 @@ mod spec {
         pub path: &'static str,
         /// A local branch name. If absent, the checkout starts empty with an unborn HEAD.
         pub branch: &'static str,
+    }
+
+    impl Worktree {
+        pub const fn new(branch: &'static str) -> Self {
+            Self {
+                name: branch,
+                path: branch,
+                branch,
+            }
+        }
     }
 
     pub struct Repository {
