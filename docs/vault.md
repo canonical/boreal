@@ -75,3 +75,29 @@ let options = ActivityOptions::with_schedule_to_close_timeout(Duration::from_sec
 
 Keep the total activity timeout bounded so an unavailable vault does not stall
 the workflow indefinitely.
+
+## Stage a secret for a subprocess
+
+For a vault that calls a tool such as `rclone` with a config file, give the
+service a private runtime directory:
+
+```nix
+systemd.services.boreal-worker-alice-vault.serviceConfig = {
+  RuntimeDirectory = "boreal-vault-alice";
+  RuntimeDirectoryMode = "0700";
+};
+```
+
+In the Activity, pass that directory to `SecretBytes::stage_file`. With one
+`RuntimeDirectory`, systemd also exposes its absolute path as `RUNTIME_DIRECTORY`.
+
+```rust,ignore
+let config = SecretBytes::read("oem-rclone-config")?.stage_file(runtime_dir)?;
+// Pass config.path() to rclone --config. Keep config alive until rclone exits.
+```
+
+`StagedSecretFile` owns a `0600` copy, not the Boreal store file. Wait for the
+subprocess to exit before dropping the guard, including on Activity cancellation.
+Drop attempts to remove the staging directory and any sidecars. It is not secure
+erasure and cannot run after a kill; systemd removes the runtime directory when
+the service stops. Edits to the staged config are not written back to the vault.

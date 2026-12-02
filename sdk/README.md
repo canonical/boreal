@@ -25,6 +25,9 @@ write Temporal workflows or activities.
 - `secret::SecretBytes::read(name)` (feature `read-secrets`) — reads user-managed
   values into a buffer that is wiped on drop, inside a dedicated
   [vault package](../docs/vault.md).
+- `SecretBytes::stage_file(runtime_dir)` — returns a `secret::StagedSecretFile`
+  for tools that require a config path. See
+  [staging secrets for subprocesses](../docs/vault.md#stage-a-secret-for-a-subprocess).
 
 ## Artifacts
 
@@ -177,4 +180,12 @@ change.
 cargo fmt --manifest-path sdk/Cargo.toml --all -- --check
 cargo test --manifest-path sdk/Cargo.toml --locked
 cargo test --manifest-path sdk/Cargo.toml --workspace --all-features --locked
+```
+
+With `rclone` on `PATH`, you can also exercise the staged config against its
+local backend. The test uses no network or real secrets.
+
+```sh
+cargo test --manifest-path sdk/Cargo.toml --locked --features read-secrets \
+  test_rclone_reads_staged_config -- --ignored
 ```
