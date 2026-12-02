@@ -1,7 +1,4 @@
 mod git;
-#[cfg(any(feature = "vault", test))]
-#[allow(dead_code)] // Nothing stages credentials until the download activities are wired up.
-mod staged_secret;
 
 mod activities {
     use std::sync::Arc;
