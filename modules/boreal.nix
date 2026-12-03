@@ -282,7 +282,7 @@ in
                 type = permissionType;
                 default = false;
                 description = ''
-                  Default read policy for this user's workers (`status`, `result`, `view`, and `list`).
+                  Default read policy for this user's workers (`status`, `result`, `view`, `list`, and queries).
                   `true` grants all Boreal users, `false` grants none beyond the owner,
                   and a list grants named Boreal users.
                 '';
@@ -292,7 +292,7 @@ in
                 type = permissionType;
                 default = false;
                 description = ''
-                  Default write policy for this user's workers (`run` and `cancel`).
+                  Default write policy for this user's workers (`run`, signals, and updates).
                   `true` grants all Boreal users, `false` grants none beyond the owner,
                   and a list grants named Boreal users.
                 '';

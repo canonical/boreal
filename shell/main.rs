@@ -489,25 +489,13 @@ fn complete_launch(mut launch: Launch, ctx: &Context) -> Result<Option<Action>, 
     ctx.prepare_run(launch, false).map(Some)
 }
 
-fn choose_workflow_id(
-    ctx: &Context,
-    mode: &Mode,
-    owner: &str,
-    kind: Target,
-) -> Result<Option<String>, String> {
+fn choose_workflow_id(ctx: &Context, mode: &Mode, owner: &str) -> Result<Option<String>, String> {
     if ctx.catalog().has_any_read(ctx.caller(), owner)
         && let Response::List(entries) = mode.send(&Request::List {
             owner: owner.to_owned(),
         })?
     {
-        let mut ids: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| {
-                kind != Target::Cancel
-                    || ctx.catalog().can_write(ctx.caller(), owner, &entry.worker)
-            })
-            .map(|entry| entry.workflow_id)
-            .collect();
+        let mut ids: Vec<_> = entries.into_iter().map(|entry| entry.workflow_id).collect();
         ids.sort_unstable();
         ids.dedup();
         if !ids.is_empty() {
@@ -531,7 +519,7 @@ fn complete_action(action: Action, ctx: &Context, mode: &Mode) -> Result<Option<
             let id = if kind == Target::List || id.is_some() {
                 id
             } else {
-                let Some(id) = choose_workflow_id(ctx, mode, &owner, kind)? else {
+                let Some(id) = choose_workflow_id(ctx, mode, &owner)? else {
                     return Ok(None);
                 };
                 catalog::validate_workflow_id(&id).map_err(|e| e.detail())?;

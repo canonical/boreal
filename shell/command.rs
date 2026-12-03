@@ -266,11 +266,7 @@ impl Context {
         let message = |verb, about| {
             Command::new(verb)
                 .about(about)
-                .arg(
-                    execution_arg()
-                        .help("Workflow ID in your account")
-                        .required(true),
-                )
+                .arg(execution_arg().required(true))
                 .arg(
                     Arg::new("name")
                         .value_name("NAME")
@@ -282,7 +278,7 @@ impl Context {
                 ))
         };
         let send_message_cmd = Command::new("send-message")
-            .about("Send a message to a workflow you own")
+            .about("Send a query, signal, or update to a workflow")
             .subcommand_required(true)
             .subcommand(message("signal", "Send a signal"))
             .subcommand(message("query", "Send a query and print its result"))
@@ -420,9 +416,18 @@ impl Context {
                     catalog::validate_workflow_id(id).map_err(|e| invalid(&mut cmd, e.detail()))?;
                 }
                 let id = id.map(str::to_owned);
-                let owner = self
-                    .target_owner(explicit, kind == Target::Cancel)
-                    .map_err(|e| invalid(&mut cmd, e))?;
+                let owner = if kind == Target::Cancel {
+                    if explicit.is_some_and(|owner| owner != self.caller()) {
+                        return Err(invalid(
+                            &mut cmd,
+                            "permission denied: only the run owner can cancel",
+                        ));
+                    }
+                    Some(self.caller().to_owned())
+                } else {
+                    self.target_owner(explicit, false)
+                        .map_err(|e| invalid(&mut cmd, e))?
+                };
                 if let Some(action) = owner
                     .clone()
                     .and_then(|owner| kind.action(owner, id.clone()))
@@ -453,12 +458,10 @@ impl Context {
                     .get_one::<String>("id")
                     .expect("required workflow ID");
                 let (id, owner) = split_selector(selector).map_err(|e| invalid(&mut cmd, e))?;
-                if owner.is_some_and(|owner| owner != self.caller()) {
-                    return Err(invalid(
-                        &mut cmd,
-                        "send-message is only available for your own workflows",
-                    ));
-                }
+                let owner = self
+                    .target_owner(owner, kind != MessageKind::Query)
+                    .map_err(|e| invalid(&mut cmd, e))?
+                    .ok_or_else(|| invalid(&mut cmd, "specify an account"))?;
                 catalog::validate_workflow_id(id).map_err(|e| invalid(&mut cmd, e.detail()))?;
                 let name = message
                     .get_one::<String>("name")
@@ -470,7 +473,7 @@ impl Context {
                 }
                 Action::SendMessage {
                     id: id.to_owned(),
-                    owner: self.caller().to_owned(),
+                    owner,
                     kind,
                     name: name.clone(),
                     input,
@@ -716,10 +719,10 @@ mod tests {
                 },
             ),
             (
-                "cancel run-1/bob",
+                "cancel run-1/alice",
                 Action::Cancel {
                     id: "run-1".into(),
-                    owner: "bob".into(),
+                    owner: "alice".into(),
                 },
             ),
             (
@@ -858,7 +861,7 @@ mod tests {
             "send-message",
             "send-message signal",
             "send-message signal job",
-            "send-message query job/bob current_state",
+            "send-message query job/unknown current_state",
             "send-message signal job/ notify",
             "send-message query temporal-sys-forbidden current_state",
             "send-message update job ' '",

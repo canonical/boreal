@@ -458,7 +458,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
     finally:
         alice.close()
 
-    # Interactive SSH PTY as bob: delegated run/read/cancel + denied run/cancel
+    # Interactive SSH PTY as bob: delegated run/read and owner-only cancellation.
     bob = SshPtySession("bob")
     try:
         bob.wait_for(b"Boreal lab shell (bob)", "bob on 󰇅 ".encode())
@@ -480,18 +480,22 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
         bob.wait_for(b"error: permission denied")
 
         bob.send(b"cancel bob-del-1/alice\r")
-        bob.wait_for(b"Cancel DemoWorkflow 'bob-del-1'", b"[y/N]: ", wait_prompt=False)
-        bob.send(b"n\r")
-        bob.wait_for(b"cancellation aborted.")
+        bob.wait_for(b"only the run owner can cancel")
         bob.send(b"status bob-del-1/alice\r")
         bob.wait_for(b"status:      running")
 
-        bob.send(b"cancel bob-del-1/alice\r")
-        bob.wait_for(b"Cancel DemoWorkflow 'bob-del-1'", b"[y/N]: ", wait_prompt=False)
-        bob.send(b"y\r")
-        bob.wait_for(b"cancellation requested for DemoWorkflow 'bob-del-1'")
     finally:
         bob.close()
+
+    alice = SshPtySession("alice")
+    try:
+        alice.wait_for(b"Boreal lab shell (alice)")
+        alice.send(b"cancel bob-del-1\r")
+        alice.wait_for(b"Cancel DemoWorkflow 'bob-del-1'", b"[y/N]: ", wait_prompt=False)
+        alice.send(b"y\r")
+        alice.wait_for(b"cancellation requested for DemoWorkflow 'bob-del-1'")
+    finally:
+        alice.close()
 
     # Interactive SSH PTY as carol: list filtering & denied read on count/alice and bob
     carol = SshPtySession("carol")
@@ -560,9 +564,9 @@ def test_workflow_messages() -> None:
     # Sending a message must not start a workflow.
     ssh("alice", *finish, json.dumps("not started"), error="not found|does not exist")
 
-    # Bob has ordinary write access and starts this run. Carol has ordinary read access.
+    # Bob has write access. Carol has read access, but not write access.
     started = ssh(
-        "bob", "run", "messages/alice", "--id", workflow_id, "--input-json", json.dumps(initial)
+        "alice", "run", "messages", "--id", workflow_id, "--input-json", json.dumps(initial)
     )
     assert f"started MessageWorkflow '{workflow_id}' on messages/alice" in started, started
     status = ssh("carol", "status", target)
@@ -570,20 +574,17 @@ def test_workflow_messages() -> None:
 
     snapshot = ("send-message", "query", workflow_id, "snapshot")
     assert json.loads(ssh("alice", *snapshot)) == initial
+    assert json.loads(ssh("carol", "send-message", "query", target, "snapshot")) == initial
     rejected_state = json.dumps({"label": "denied", "count": 99})
-    for user in ["bob", "carol"]:
-        for kind, name, args in [
-            ("query", "snapshot", []),
-            ("update", "replace", ["--input-json", rejected_state]),
-            ("signal", "finish", ["--input-json", json.dumps("denied")]),
-        ]:
-            ssh(
-                user, "send-message", kind, target, name, *args,
-                error="namespace owner|own workflows",
-            )
+    for kind, name, value in [
+        ("update", "replace", rejected_state),
+        ("signal", "finish", json.dumps("denied")),
+    ]:
+        ssh("carol", "send-message", kind, target, name, "--input-json", value,
+            error="permission denied")
 
     replace = ("send-message", "update", target, "replace", "--input-json")
-    response = ssh("alice", *replace, "-", stdin=json.dumps(updated) + "\n")
+    response = ssh("bob", *replace, "-", stdin=json.dumps(updated) + "\n")
     assert json.loads(response) == ["updated", 7], response
     ssh(
         "alice",

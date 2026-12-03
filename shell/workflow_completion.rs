@@ -26,14 +26,18 @@ impl Grammar for Context {
                     .iter()
                     .map(String::as_str)
                     .filter(|word| *word != "--no-ask");
-                if matches!(args.next(), Some("signal" | "query" | "update"))
+                if let Some(kind @ ("signal" | "query" | "update")) = args.next()
                     && args.next().is_none()
                 {
                     return prefix
                         .rsplit_once('/')
                         .filter(|(id, _)| catalog::validate_workflow_id(id).is_ok())
-                        .map(|(id, _)| (format!("{id}/{}", self.caller()), None))
                         .into_iter()
+                        .flat_map(|(id, _)| {
+                            self.owners(kind != "query")
+                                .into_iter()
+                                .map(move |owner| (format!("{id}/{owner}"), None))
+                        })
                         .collect();
                 }
                 return Vec::new();
@@ -46,9 +50,13 @@ impl Grammar for Context {
                     .filter(|(id, _)| catalog::validate_workflow_id(id).is_ok())
                     .into_iter()
                     .flat_map(|(id, _)| {
-                        self.owners(verb == "cancel")
-                            .into_iter()
-                            .map(move |owner| (format!("{id}/{owner}"), None))
+                        (if verb == "cancel" {
+                            vec![self.caller()]
+                        } else {
+                            self.owners(false)
+                        })
+                        .into_iter()
+                        .map(move |owner| (format!("{id}/{owner}"), None))
                     })
                     .collect();
             }
@@ -228,7 +236,7 @@ train-pkg:
             );
         }
         for line in [
-            "send-message signal job/b",
+            "send-message signal job/unregistered",
             "send-message query job handler/",
             "send-message update job --input-json job/",
         ] {

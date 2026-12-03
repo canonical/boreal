@@ -37,8 +37,8 @@ changes pages. Field help comes from the Rust input type's doc comments.
 
 After submission, use `list` to find executions, `status job-42` to check the
 state, `view job-42` to inspect a live run, or `result job-42` to see the output
-when it is available. These commands respect lab permissions. If you have
-permission to cancel a workflow, `cancel job-42` asks for confirmation (`[y/N]`).
+when it is available. These commands respect lab permissions. Only the run
+owner can cancel a workflow; `cancel job-42` asks for confirmation (`[y/N]`).
 Use `permissions` to inspect the policy visible to your account.
 
 Use `list bob` to list another account's workflows. For a specific execution,
@@ -59,9 +59,10 @@ send-message update job-42 set-label --input-json '"reviewed"'
 ```
 
 The syntax is `send-message signal|query|update ID[/OWNER] NAME [--input-json JSON|-]`.
-You can only send messages to workflows in your own account, even if you have
-read or write access to another account's workflows. As with `result`, append
-your own `/OWNER` suffix explicitly if the ID itself contains a slash.
+Queries require `read`; signals and updates require `write`. Neither permission
+implies the other. An update can return its handler's response without granting
+access to workflow results or history. As with `result`, append `/OWNER`
+explicitly if the ID itself contains a slash.
 
 Use handler names documented by your lab; Boreal does not discover names or
 prompt for arguments. Omitting `--input-json` passes no arguments. Supplying

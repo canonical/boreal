@@ -20,8 +20,8 @@ store:
   contain `schema.yaml`. Each file is keyed by worker output name and carries
   `workflow`, `description`, and ordered `args`.
 - `/etc/boreal/users/<user>/perms.yaml` (`0440`, `root:boreal`): each user's
-  default and resolved per-worker `read` (`status`, `result`, `view`, `list`)
-  and `write` (`run`, `cancel`) policies (`true` grants all Boreal users,
+  default and resolved per-worker `read` (`status`, `result`, `view`, `list`, queries)
+  and `write` (`run`, signals, updates) policies (`true` grants all Boreal users,
   `false` grants none beyond the owner, and a list grants named Boreal users;
   owners always control their own workers).
 
@@ -48,8 +48,8 @@ of the Boreal input does not affect that downstream identity.
     `boreal-broker` describes the workflow, resolves its task queue back to the
     configured worker and verifies `workflow` matches the registered schema.
     `cancel` and `send-message` target the verified `run_id`, not whoever next
-    uses the same workflow ID. Only the authenticated namespace owner can send
-    messages; delegated `read` and `write` grants do not permit it.
+    uses the same workflow ID. Queries require `read`, signals and updates
+    require `write`, and shell cancellation is reserved for the run owner.
   - `/run/boreal/updater.sock` (`0600 root:root`, verified `SO_PEERCRED` UID `0`)
     for `boreal-updater`.
   - Per-worker loopback listeners inside each worker network namespace.

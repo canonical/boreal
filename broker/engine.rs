@@ -20,6 +20,16 @@ pub struct Engine<B: Backend> {
     updater_operations: tokio::sync::Mutex<()>,
 }
 
+fn require_run_owner(caller: &str, owner: &str) -> Result<(), (ErrorCode, String)> {
+    if caller != owner {
+        return Err((
+            ErrorCode::PermissionDenied,
+            "only the run owner can cancel".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<B: Backend> Engine<B> {
     pub fn new(catalog: Catalog, coordinator: Arc<Coordinator>, backend: Arc<B>) -> Self {
         Self {
@@ -201,6 +211,7 @@ impl<B: Backend> Engine<B> {
                 Ok(Response::WorkflowResult(outcome))
             }
             Request::PrepareCancel { owner, id } => {
+                require_run_owner(caller, &owner)?;
                 catalog::validate_workflow_id(&id).map_err(map_catalog_err)?;
                 let detail = self
                     .authorize_and_describe_write(caller, &owner, &id, None)
@@ -208,6 +219,7 @@ impl<B: Backend> Engine<B> {
                 Ok(Response::CancelPrepared(detail))
             }
             Request::Cancel { owner, id, run_id } => {
+                require_run_owner(caller, &owner)?;
                 catalog::validate_workflow_id(&id).map_err(map_catalog_err)?;
                 if run_id.trim().is_empty() {
                     return Err((
@@ -237,12 +249,6 @@ impl<B: Backend> Engine<B> {
                 name,
                 input,
             } => {
-                if caller != owner {
-                    return Err((
-                        ErrorCode::PermissionDenied,
-                        "only the workflow's namespace owner can send messages".into(),
-                    ));
-                }
                 catalog::validate_workflow_id(&id).map_err(map_catalog_err)?;
                 input::validate_handler_name(&name)
                     .map_err(|error| (ErrorCode::InvalidArgument, error.into()))?;
@@ -1311,7 +1317,7 @@ workers:
             Response::Error {
                 code: ErrorCode::PermissionDenied,
                 message,
-            } if message.contains("'count/alice'")
+            } if message.contains("only the run owner")
         ));
 
         // Spoofed/mismatched workflowType in Temporal must fail closed!
@@ -1343,17 +1349,17 @@ workers:
     }
 
     #[tokio::test]
-    async fn test_workflow_messages_require_owner_and_use_verified_run() {
+    async fn test_workflow_messages_enforce_permissions_and_use_verified_run() {
         let dir = tempfile::tempdir().unwrap();
         let coord = Arc::new(Coordinator::open(dir.path(), false).unwrap());
         let backend = Arc::new(MockBackend {
             state: Mutex::new(MockState::default()),
         });
         let engine = Engine::new(demo_catalog(), coord, Arc::clone(&backend));
-        // Bob can start and inspect greet/alice, but only Alice can send it messages.
+        // Bob has write; Carol only has read.
         let started = engine
             .handle_user_request(
-                "bob",
+                "alice",
                 Request::Run {
                     owner: "alice".into(),
                     worker: "greet".into(),
@@ -1391,14 +1397,19 @@ workers:
             ),
         ] {
             let req = message(kind, "handler", input);
+            let (allowed, denied) = if kind == MessageKind::Query {
+                ("carol", "dave")
+            } else {
+                ("bob", "carol")
+            };
             assert!(matches!(
-                engine.handle_user_request("bob", req.clone()).await,
+                engine.handle_user_request(denied, req.clone()).await,
                 Response::Error {
                     code: ErrorCode::PermissionDenied,
                     ..
                 }
             ));
-            assert_eq!(engine.handle_user_request("alice", req).await, expected);
+            assert_eq!(engine.handle_user_request(allowed, req).await, expected);
         }
         for req in [
             message(MessageKind::Signal, "", None),

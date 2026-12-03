@@ -210,14 +210,11 @@ def main():
 
             # Cancel requires confirmation: 'n' aborts, 'y' proceeds.
             os.write(master, b"cancel run-1/bob\r")
-            wait_for(b"Cancel DemoWorkflow 'run-1'", b"[y/N]: ")
+            wait_for(b"only the run owner can cancel", ok_arrow)
+            os.write(master, b"cancel sample-1\r")
+            wait_for(b"Cancel DemoWorkflow 'sample-1'", b"[y/N]: ")
             os.write(master, b"n\r")
             wait_for(b"cancellation aborted.", ok_arrow)
-
-            os.write(master, b"cancel run-1/bob\r")
-            wait_for(b"Cancel DemoWorkflow 'run-1'", b"[y/N]: ")
-            os.write(master, b"y\r")
-            wait_for(b"[mock] cancellation requested for DemoWorkflow 'run-1' on greet/bob", ok_arrow)
 
             # Cancelling both of alice's workflows drops the count to 0 and omits '[...]'.
             os.write(master, b"cancel sample-1\r")
