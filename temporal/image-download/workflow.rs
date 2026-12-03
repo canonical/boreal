@@ -21,14 +21,20 @@ use cachy::{
 
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-fn options(namespace: &str, seconds: u64) -> ActivityOptions {
-    ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(seconds))
-        .task_queue(worker::vault_task_queue(namespace))
-        .do_not_eagerly_execute(true)
-        .heartbeat_timeout(Duration::from_secs(20))
-        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
-        .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
-        .build()
+fn options(task_queue: &str, seconds: u64) -> Result<ActivityOptions, WorkflowTermination> {
+    let credential_owner = task_queue
+        .strip_suffix("-image-download")
+        .filter(|owner| !owner.is_empty())
+        .ok_or_else(|| rejected("invalid image download task queue"))?;
+    Ok(
+        ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(seconds))
+            .task_queue(worker::vault_task_queue(credential_owner))
+            .do_not_eagerly_execute(true)
+            .heartbeat_timeout(Duration::from_secs(20))
+            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+            .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+            .build(),
+    )
 }
 
 fn rejected(message: &'static str) -> WorkflowTermination {
@@ -56,7 +62,7 @@ impl ImageDownloadDirect {
         ctx.execute_activity(
             Activities::download_image,
             input,
-            options(ctx.namespace(), 3600),
+            options(ctx.task_queue(), 3600)?,
         )
         .await
         .map_err(activity_failure)
@@ -156,7 +162,7 @@ impl ImageDownload {
                     .execute_activity(
                         Activities::list_images,
                         input.clone(),
-                        options(ctx.namespace(), 90),
+                        options(ctx.task_queue(), 90)?,
                     )
                     .await
                     .map_err(activity_failure)?;
@@ -234,6 +240,13 @@ impl ImageDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_download_uses_the_worker_owners_vault() {
+        let activity = options("sutton-image-download", 90).unwrap();
+        assert_eq!(activity.task_queue.as_deref(), Some("sutton-vault"));
+        assert!(options("pseudoc-sanity-test", 90).is_err());
+    }
 
     #[test]
     fn test_only_first_valid_selection_wins() {

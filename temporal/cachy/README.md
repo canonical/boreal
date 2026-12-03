@@ -33,6 +33,12 @@ ID leaves the run waiting and appears in `rejection`. The first valid selection
 wins; it starts the `direct` child with the exact path and size rather
 than resolving `latest` again. Unselected runs expire after ten minutes.
 Automation can start `--workflow direct` without messaging the run.
+When Beijing pins a Boreal revision with caller-owned runs, enable
+`boreal.users.sutton.workers.image-download.executionNamespaces = [ "pseudoc" ];`.
+Then `pseudoc` can start `run image-download/sutton` and use `status`, `result`,
+and `send-message` on the resulting ID in their own account. The download still
+uses the vault selected by the deployment queue (`sutton-vault`), not the run
+namespace. The current lockfile does not yet enable delegated execution.
 
 The public download worker keeps one candidate snapshot per share, keyed by
 directory scope and fresh for 60 seconds. Reads never touch the secret store.
