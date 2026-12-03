@@ -104,6 +104,7 @@ pkgs.testers.runNixOSTest {
               };
               messages = {
                 package = labWorker.messages;
+                executionNamespaces = [ "bob" ];
                 permissions = {
                   read = [ "carol" ];
                   write = [ "bob" ];

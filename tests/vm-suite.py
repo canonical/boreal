@@ -575,6 +575,7 @@ def test_workflow_messages() -> None:
     snapshot = ("send-message", "query", workflow_id, "snapshot")
     assert json.loads(ssh("alice", *snapshot)) == initial
     assert json.loads(ssh("carol", "send-message", "query", target, "snapshot")) == initial
+    ssh("bob", "send-message", "query", target, "snapshot", error="permission denied")
     rejected_state = json.dumps({"label": "denied", "count": 99})
     for kind, name, value in [
         ("update", "replace", rejected_state),
@@ -593,6 +594,15 @@ def test_workflow_messages() -> None:
         error="message label must not be empty",
     )
     assert json.loads(ssh("alice", *snapshot)) == updated
+
+    # Write-only launch permission is enough to own a new interactive run, not to
+    # read another run on the same worker.
+    delegated = "caller-messages-1"
+    started = ssh("bob", "run", "messages/alice", "--id", delegated, "--input-json", json.dumps(initial))
+    assert "on messages/alice in bob" in started, started
+    assert json.loads(ssh("bob", "send-message", "query", delegated, "snapshot")) == initial
+    ssh("alice", "status", f"{delegated}/bob", error="permission denied")
+    assert ssh("bob", "send-message", "signal", delegated, "finish", "--input-json", '"owned"') == "Signal accepted.\n"
 
     # Exercise the interactive command separately from the no-PTY path.
     alice = SshPtySession("alice")
@@ -929,12 +939,12 @@ def test_safe_updates_drain_switch_and_recovery(temporal_cli: str) -> None:
         assert "phase=prebuilt" in pre_st and f"rev={rev_v2}" in pre_st, pre_st
         assert not pathlib.Path("/etc/boreal-updated-generation").exists()
 
-        alice = SshPtySession("alice")
+        bob = SshPtySession("bob")
         try:
-            alice.wait_for(b"Boreal lab shell (alice)")
-            # Parent workflow spawns a child workflow with a 15s timer + activity!
-            alice.send(run_line("greet", "drain-parent-1", "child:Grace", 15))
-            alice.wait_for(b"started DemoWorkflow 'drain-parent-1'")
+            bob.wait_for(b"Boreal lab shell (bob)")
+            # A delegated parent spawns a child on the same worker before the gate closes.
+            bob.send(run_line("greet", "drain-parent-1", "child:Grace", 15, owner="alice"))
+            bob.wait_for(b"started DemoWorkflow 'drain-parent-1' on greet/alice in bob")
 
             # `updater schedule` enqueues boreal-updater.service asynchronously and returns immediately.
             subprocess.run(ssh_cmd("admin", "updater schedule"), check=True, timeout=15)
@@ -949,8 +959,8 @@ def test_safe_updates_drain_switch_and_recovery(temporal_cli: str) -> None:
                 raise AssertionError(f"updater did not enter draining phase: {cur_st}")
 
             # Concurrent run must be rejected while gate is closed!
-            alice.send(run_line("greet", "race-blocked-1", "Blocked", 1))
-            alice.wait_for(b"admissions are temporarily closed")
+            bob.send(run_line("greet", "race-blocked-1", "Blocked", 1, owner="alice"))
+            bob.wait_for(b"admissions are temporarily closed")
 
             # Admin service mutation must be blocked while updater holds lock!
             svc_mut = subprocess.run(
@@ -994,7 +1004,7 @@ def test_safe_updates_drain_switch_and_recovery(temporal_cli: str) -> None:
             else:
                 raise AssertionError(f"updater did not complete activation: {post_st}")
         finally:
-            alice.close()
+            bob.close()
 
         assert (
             pathlib.Path("/etc/boreal-updated-generation").read_text().strip() == "v2-activated"
@@ -1027,12 +1037,12 @@ def test_safe_updates_drain_switch_and_recovery(temporal_cli: str) -> None:
         paused_after = sched_after.get("schedule", sched_after)["state"].get("paused", False)
         assert paused_after is False, sched_after
 
+        delegated_result = subprocess.check_output(ssh_cmd("bob", "result drain-parent-1"))
+        assert b"Hello, Grace!" in delegated_result, delegated_result
+
         alice_post = SshPtySession("alice")
         try:
             alice_post.wait_for(b"Boreal lab shell (alice)")
-            alice_post.send(b"result drain-parent-1\r")
-            alice_post.wait_for(b"Hello, Grace!")
-
             alice_post.send(run_line("greet", "post-switch-1", "Switched", 1))
             alice_post.wait_for(b"started DemoWorkflow 'post-switch-1'")
             for _ in range(30):
