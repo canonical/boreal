@@ -218,8 +218,8 @@ assert libc.ptrace(16, {worker_pid}, 0, 0) == -1, "same-UID ptrace unexpectedly 
     assert ptrace_res.returncode == 0, ptrace_res.stderr
 
     # Inside alice-greet's worker netns:
-    # - DescribeNamespace on alice is permitted for worker startup.
-    # - Cross-namespace DescribeNamespace on bob MUST fail with PermissionDenied.
+    # - DescribeNamespace on alice and delegated bob is permitted for startup.
+    # - DescribeNamespace on undelegated carol must fail.
     # - StartWorkflowExecution against a namespace the worker cannot write, and
     #   ListWorkflowExecutions, MUST fail with PermissionDenied.
     # - Internal Postgres (5432) and History (7234) ports are unreachable.
@@ -235,35 +235,13 @@ assert libc.ptrace(16, {worker_pid}, 0, 0) == -1, "same-UID ptrace unexpectedly 
         f"--regid={pw_alice.pw_gid}",
         "--clear-groups",
     ]
-    ok_desc = subprocess.run(
-        [
-            *netns_prefix,
-            temporal_cli,
-            "operator",
-            "namespace",
-            "describe",
-            "--address",
-            "127.0.0.1:7233",
-            "--namespace",
-            "alice",
-        ],
-        capture_output=True,
-        text=True,
-        env=alice_env,
-    )
-    assert ok_desc.returncode == 0, f"expected alice namespace describe to pass: {ok_desc.stderr}"
+    describe = [temporal_cli, "operator", "namespace", "describe", "--address", "127.0.0.1:7233", "--namespace"]
+    for namespace in ("alice", "bob"):
+        ok_desc = subprocess.run([*netns_prefix, *describe, namespace], capture_output=True, text=True, env=alice_env)
+        assert ok_desc.returncode == 0, f"expected {namespace} namespace describe to pass: {ok_desc.stderr}"
 
     for denied_args in [
-        [
-            temporal_cli,
-            "operator",
-            "namespace",
-            "describe",
-            "--address",
-            "127.0.0.1:7233",
-            "--namespace",
-            "bob",
-        ],
+        [*describe, "carol"],
         [
             temporal_cli,
             "workflow",
