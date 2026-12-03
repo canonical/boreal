@@ -1,5 +1,5 @@
 {
-  description = "Beijing Boreal lab (synthetic workflows only)";
+  description = "Beijing Boreal lab and image worker packages";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -30,26 +30,46 @@
     in
     {
       devShells = forAllSystems (pkgs: {
-        default = boreal.lib.mkDevShell pkgs { extraPackages = [ pkgs.openssl ]; };
+        default = boreal.lib.mkDevShell pkgs {
+          extraPackages = [
+            pkgs.openssl
+            pkgs.rclone
+          ];
+        };
       });
 
       packages = forAllSystems (
         pkgs:
-        let
-          system = pkgs.stdenv.hostPlatform.system;
-        in
         {
-          lab-worker = boreal.lib.buildRustWorker pkgs {
-            pname = "lab-worker";
+          cachy-vault = boreal.lib.buildRustVault pkgs {
+            pname = "cachy-vault";
+            src = ./temporal;
+            cargoLock.lockFile = ./temporal/Cargo.lock;
+            buildInputs = [ pkgs.rclone ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postInstall = ''
+              # Boreal moves the launcher from out/bin to the executable output.
+              vault_out="$(printenv cachy-vault)"
+              mkdir -p "$vault_out/libexec"
+              mv "$out/bin/cachy-vault" "$vault_out/libexec/cachy-vault"
+              makeWrapper "$vault_out/libexec/cachy-vault" "$out/bin/cachy-vault" \
+                --set PATH ${nixpkgs.lib.escapeShellArg (nixpkgs.lib.makeBinPath [ pkgs.rclone ])}
+            '';
+          };
+        }
+        // nixpkgs.lib.genAttrs [ "image-download" "image-flash" ] (
+          pname:
+          boreal.lib.buildRustWorker pkgs {
+            inherit pname;
             src = ./temporal;
             cargoLock.lockFile = ./temporal/Cargo.lock;
             outputs = [
               "out"
-              "beijing"
+              pname
               "schema"
             ];
-          };
-        }
+          }
+        )
         // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           vm = self.nixosConfigurations.vm.config.system.build.vm;
         }

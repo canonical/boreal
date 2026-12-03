@@ -1,7 +1,9 @@
 [workspace]
 members = [
-  "lab-worker",
-  "cachy"
+  "cachy",
+  "cachy-vault",
+  "image-download",
+  "image-flash",
 ]
 resolver = "3"
 

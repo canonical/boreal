@@ -73,7 +73,7 @@ def build_test():
     artifacts = subprocess.check_output(
         [
             "cargo", "test", "--locked", "--manifest-path", "temporal/Cargo.toml",
-            "-p", "cachy", "--bin", "cachy", "--features", "vault", "--no-run",
+            "-p", "cachy", "--lib", "--features", "vault", "--no-run",
             "--message-format=json",
         ],
         cwd=ROOT,

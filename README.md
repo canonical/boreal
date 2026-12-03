@@ -1,66 +1,37 @@
 # Beijing Boreal lab
 
-A synthetic port of the `jenkins-jobs` flows to one central-only Temporal
-worker. The `lab-worker` package still deploys as `beijing`. This pass does not
-call Jenkins, scan a network, touch devices or USB disks, upload reports, or
-write ISO files. Image and report references are fixture strings, not paths to
-artifacts.
+`lab.nix` registers `image-download` and `image-flash` for `sutton` on
+`chopstick` and in the Beijing VM. Both default to `ask`; pass `--workflow direct`
+when supplying all inputs up front. The
+[Cachy vault](temporal/cachy/README.md) supplies credentialed Activities only;
+it is not a launch target. OEM downloads require approved vault egress and
+provisioned configs; neither is supplied by the lab configuration.
 
-## Workflows
+## Flash a fixture image
 
-Use `run beijing --workflow <name>`. The shell and Temporal use the same names.
+The flash worker simulates USB writes. As the workflow owner:
 
-| Alias | Inputs and behavior |
-| --- | --- |
-| `image-create` | `label` → synthetic ISO reference. Models the old image-producing `undeploy` jobs. |
-| `image-flash` | `image_ref`, `usb_target` (`usb-01` or `usb-02`) → simulated USB flash. |
-| `image-deploy` | `image_ref`, `dut_id` → resolve the device, simulate installation, and check readiness. |
-| `dut-scan` | `{}` → replace the in-memory inventory with fixture devices. |
-| `dut-list` | `{}` → read the last snapshot. Returns `not_scanned` before a scan or after worker restart. |
-| `dut-test` | `dut_ids`, `test_plan`, optional `image_ref`, optional `clean_sessions` → one result and report reference per tested device. If an image is given, deploy it first. |
-| `dut-test-submit` | `report_ref`, `destinations` → simulated receipts. Valid destinations are `oem_share`, `c3`, `bughamster`, and `bughamster_jira`. |
+```text
+run image-flash --id flash-1 --input-json '{}'
+send-message query flash-1 candidates
+send-message signal flash-1 select-flash --input-json '{"candidate_id":1,"usb_target":"usb-01"}'
+result flash-1
+```
 
-`dut-test` runs devices in parallel and collects results in input order. The
-fixture `dut-fail` returns a failed test verdict with a report; an unknown DUT
-is not tested. Neither outcome cancels the other devices. Nothing is submitted
-automatically. Run `dut-scan` before the device workflows.
-
-The separate [`cachy` proof of concept](temporal/cachy/README.md) runs against
-temporary Git fixture repositories and is not registered on the Beijing host.
+Or start `run image-flash --workflow direct --input-json '{"image_ref":"fixture-iso:smoke","usb_target":"usb-01"}'`.
+The flash worker does not accept references to files in the vault's spool.
 
 ## Run locally
 
-Use Nix and rootless Podman on Linux. Hyphenated workflow names require a
-Boreal revision newer than the published revision pinned here. From the
-`downstreams/beijing` worktree, use the framework checkout as a temporary
-override. Once a revision with alias support is published, update the Boreal
-URL in `flake.nix`, refresh `flake.lock`, and drop the override.
+For download and flash verification, follow the
+[disposable fixture guide](temporal/cachy/README.md#verification). To check
+the lab against the framework checkout without changing the lockfile:
 
 ```sh
-launcher="$(nix build --override-input boreal ../.. --no-write-lock-file \
-  --no-link --print-out-paths .#boreal-local)/bin/boreal-local"
-"$launcher" run beijing --workflow dut-scan --id scan-1 --input-json '{}'
-"$launcher" result scan-1
-"$launcher" run beijing --workflow dut-test --id test-1 --input-json \
-  '{"dut_ids":["dut-01","dut-fail"],"test_plan":"hardware/audio"}'
-"$launcher" result test-1
-"$launcher" stop
+framework="git+file://$(git -C ../.. rev-parse --show-toplevel)"
+nix flake check --override-input boreal "$framework" --no-write-lock-file
 ```
 
-`run` returns after submission. If `result` reports that a workflow is still
-running, try it again after completion.
-
-To exercise every alias, including deploy-before-test and report submission,
-run the smoke test. It uses and stops a disposable local profile.
-
-```sh
-python3 tests/smoke.py "$launcher"
-nix flake check --override-input boreal ../.. --no-write-lock-file
-nix develop --override-input boreal ../.. --no-write-lock-file \
-  -c cargo test --manifest-path temporal/Cargo.toml --workspace --locked
-```
-
-For an SSH check on a disposable central host, add your public key to
-`boreal.vm.devAuthorizedKeys` and run
-`nix run --override-input boreal ../.. --no-write-lock-file .#vm`. Connect as `beijing`
-on port `2222` and use the same `run` and `result` commands.
+For an SSH check, add your public key to the VM's `boreal.vm.devAuthorizedKeys`
+and run `nix run --override-input boreal "$framework" --no-write-lock-file .#vm`.
+Connect as `sutton` on port `2222` to try the fixture flash workflow.

@@ -1,7 +1,13 @@
-{ self, config, lib, pkgs, ... }:
+{
+  self,
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
-  workers = self.packages.${pkgs.stdenv.hostPlatform.system};
+  packages = self.packages.${pkgs.stdenv.hostPlatform.system};
   authorizedKeys =
     users:
     let
@@ -24,23 +30,36 @@ in
       "pseudoc"
     ];
 
-    users.sutton = let
-      members = [
-        "pseudoc"
-      ];
-    in {
-      keys = authorizedKeys members;
+    users.sutton =
+      let
+        members = [
+          "pseudoc"
+        ];
+      in
+      {
+        keys = authorizedKeys members;
 
-      permissions = {
-        read = members;
-        write = members;
-      };
+        permissions = {
+          read = members;
+          write = members;
+        };
 
-      workers.beijing = {
-        package = workers.lab-worker.beijing;
-        placement.central = true;
+        workers = {
+          image-download = {
+            package = packages.image-download.image-download;
+            stateDirectory.enable = true;
+          };
+          image-flash.package = packages.image-flash.image-flash;
+        };
+
+        vault = {
+          package = packages.cachy-vault.cachy-vault;
+          grants.image-download = [
+            "cachy-list-images"
+            "cachy-download-image"
+          ];
+        };
       };
-    };
 
     users.pseudoc = {
       accounts.github = {

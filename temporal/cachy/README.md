@@ -1,7 +1,67 @@
-# Cachy Git cache
+# Cachy
 
-Cachy keeps named Git remotes in a bare cache and manages linked worktrees
-with `git2`. It is not registered as a worker on the Beijing host.
+Cachy is the activity-only vault behind the public `image-download` worker.
+It does not expose a `run cachy` command. Its `git2` cache for named remotes
+and linked worktrees is a separate proof of concept.
+
+## Image downloads
+
+| Launch | Input |
+| --- | --- |
+| `run image-download` (`ask`) | `share`, optional `directory`. Query `candidates`, then Signal `select-image` with `{"candidate_id":1}`. |
+| `run image-download --workflow direct` | `share`, `source`, optional `expected_bytes` for an exact ISO. Pass an ISO path, a directory that contains exactly one ISO, or a `latest` marker. |
+
+Share aliases are `sutton` (root `releases/resolute`) and `lyoncore` (root
+`github-artifacts/oem-pc-image-builder/bootstrap-resolute-generic-hwe-26.04`).
+Paths are relative to the configured share root; an empty path means that root.
+A `latest` marker must point to a sibling build directory; if the marker
+contains a relative path, only its final component is used. Candidates are
+sorted by source path and capped at 100. Narrow the scope if it exceeds the
+limit.
+
+Once the worker is registered, connect as the workflow owner and run:
+
+```text
+run image-download --id choose-iso --input-json '{"share":"sutton","directory":"latest"}'
+send-message query choose-iso candidates
+send-message signal choose-iso select-image --input-json '{"candidate_id":1}'
+result choose-iso
+```
+
+Wait for the Query to report `waiting` before sending the Signal. An invalid
+ID leaves the run waiting and appears in `rejection`. The first valid selection
+wins; it starts the `direct` child with the exact path and size rather
+than resolving `latest` again. Unselected runs expire after ten minutes.
+Automation can start `--workflow direct` without messaging the run.
+
+The public download worker keeps one candidate snapshot per share, keyed by
+directory scope and fresh for 60 seconds. Reads never touch the secret store.
+On a miss or stale snapshot, `ask` requests a vault listing and atomically
+replaces the snapshot. `direct` resolves and checks the source at download time.
+
+Both return `{image_ref, source, bytes}`. The vault stages and verifies the
+transfer before publishing a private `cachy-local:<run-id>` reference to
+`<run-id>.iso` in its spool. This is not a shared artifact store, and the
+synthetic flash worker does not consume it. A same-size replacement
+upstream is not detected by selection alone. No complete directory archive or
+Mattermost notification is produced.
+
+## Vault deployment prerequisites
+
+`lab.nix` registers the public workers and Cachy vault for `sutton` on the
+Beijing host and VM. The vault enables `read-secrets`; only `image-download`
+may invoke `cachy-list-images` and `cachy-download-image`. Its package supplies
+`rclone`. Boreal supplies private systemd directories for the candidate cache,
+staged configs, and the spool.
+
+Before using OEM downloads, configure vault egress to the approved OEM hosts.
+Provision the service owner's `oem-share-sutton-rclone` or
+`oem-share-lyoncore-rclone` secret via `secrets set` with the corresponding
+config bytes on stdin. Each config defines an `oem-share` remote. The vault
+passes only a staged copy to `rclone`; OAuth/config edits are not persisted.
+Plan spool capacity and an
+operator-managed retention policy before using it with real ISOs. Transfers
+are capped at 32 GiB per image; they do not enforce a total spool quota.
 
 ## Authenticated HTTPS remotes
 
@@ -29,30 +89,42 @@ ssh -T <vault-owner>@<boreal-host> 'secrets set cachy-github-token' < ./github-t
 for credentials. It does not persist the token in Git config. Authenticated
 transfers reject effective URL overrides and disable cross-host redirects.
 
-Use the `vault` Cargo feature only in the dedicated central vault package.
-Ordinary Cachy builds cannot use secret-backed remotes; opening the cache and
+The Git proof of concept uses the `vault` Cargo feature for its isolated HTTPS
+test. Ordinary builds cannot use secret-backed remotes; opening the cache and
 managing local worktrees do not require a token. The activity registration,
 cache access, and vault egress to the configured Git hosts are deployment work
 and are not configured here.
 
-## File-based credentials
-
-When wiring up an `rclone` vault Activity, update the Boreal pin to a revision
-that provides `boreal_sdk::secret::SecretBytes::stage_file`. Stage the config in
-the service's private systemd `RuntimeDirectory` (`0700`) and pass only the
-guard's path to `rclone --config`. Keep the guard alive until `rclone` exits,
-including when cancelling the Activity. Changes to the staged config are not
-saved to the vault.
-
 ## Verification
 
-Run the unit tests with and without the vault feature. On Linux, the optional
-HTTPS fixture also needs Git, OpenSSL, Python 3, and unprivileged user and
-mount namespaces. It uses a temporary Boreal home and a loopback Git server,
-not your real secrets or hosted repositories.
+Run the locked workspace tests. The image smoke test starts a disposable
+Temporal dev server, both public workers and the vault against a local
+`rclone` share and a synthetic config in an isolated home. It needs Python 3,
+the Temporal CLI, `rclone`, and unprivileged user and mount namespaces on Linux.
+The optional HTTPS Git fixture also needs Git and OpenSSL.
+
+Until the framework changes are published and pinned, use a temporary
+override to the framework checkout from the Beijing worktree:
 
 ```sh
-nix develop -c cargo test --locked --manifest-path temporal/Cargo.toml -p cachy --bin cachy
-nix develop -c cargo test --locked --manifest-path temporal/Cargo.toml -p cachy --bin cachy --features vault
-nix develop -c python3 tests/cachy-https.py
+framework="git+file://$(git -C ../.. rev-parse --show-toplevel)"
+nix develop --override-input boreal "$framework" --no-write-lock-file
+```
+
+In that shell:
+
+```sh
+cargo test --locked --manifest-path temporal/Cargo.toml --workspace
+python3 tests/cachy-download.py
+cargo test --locked --manifest-path temporal/Cargo.toml -p cachy --lib --features vault
+python3 tests/cachy-https.py
+```
+
+To also verify the packaged vault can run `rclone` without inheriting it from
+the shell, run in the same dev shell:
+
+```sh
+vault="$(nix build --override-input boreal "git+file://$(git -C ../.. rev-parse --show-toplevel)" \
+  --no-write-lock-file --no-link --print-out-paths '.#cachy-vault^cachy-vault')"
+python3 tests/cachy-download.py --vault "$vault/bin/cachy-vault"
 ```

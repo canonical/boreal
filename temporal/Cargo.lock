@@ -139,12 +139,26 @@ dependencies = [
  "git2",
  "schemars",
  "serde",
+ "serde_json",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
- "temporalio-workflow",
- "tokio",
  "url",
+]
+
+[[package]]
+name = "cachy-vault"
+version = "0.1.0"
+dependencies = [
+ "boreal-sdk",
+ "cachy",
+ "futures",
+ "serde",
+ "serde_json",
+ "temporalio-common",
+ "temporalio-macros",
+ "temporalio-sdk",
+ "tokio",
 ]
 
 [[package]]
@@ -903,6 +917,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-download"
+version = "0.1.0"
+dependencies = [
+ "boreal-sdk",
+ "cachy",
+ "futures",
+ "serde",
+ "temporalio-common",
+ "temporalio-macros",
+ "temporalio-sdk",
+ "temporalio-workflow",
+]
+
+[[package]]
+name = "image-flash"
+version = "0.1.0"
+dependencies = [
+ "boreal-sdk",
+ "futures",
+ "schemars",
+ "serde",
+ "temporalio-common",
+ "temporalio-macros",
+ "temporalio-sdk",
+ "temporalio-workflow",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -955,20 +997,6 @@ checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
-]
-
-[[package]]
-name = "lab-worker"
-version = "0.1.0"
-dependencies = [
- "boreal-sdk",
- "futures",
- "schemars",
- "serde",
- "temporalio-common",
- "temporalio-macros",
- "temporalio-sdk",
- "temporalio-workflow",
 ]
 
 [[package]]

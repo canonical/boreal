@@ -979,13 +979,7 @@ fn remote_callbacks<'a>(
                 return Err(auth_error("refusing unexpected Git credential challenge"));
             }
             tried = true;
-            let token = read_token(secret)?;
-            let token = token.trim_end_matches(['\r', '\n']);
-            if token.is_empty() || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
-                return Err(auth_error("invalid Git token"));
-            }
-            Cred::userpass_plaintext(username, token)
-                .map_err(|_| auth_error("could not construct Git credential"))
+            git_credential(username, secret)
         });
         return callbacks;
     }
@@ -1027,12 +1021,22 @@ fn remote_callbacks<'a>(
 }
 
 #[cfg(feature = "vault")]
-fn read_token(secret: &str) -> Result<String, Error> {
-    boreal_sdk::secret::read(secret).map_err(|_| auth_error("could not read Git token"))
+fn git_credential(username: &str, secret: &str) -> Result<git2::Cred, Error> {
+    let token = boreal_sdk::secret::SecretBytes::read(secret)
+        .map_err(|_| auth_error("could not read Git token"))?;
+    let token = token
+        .expose_str()
+        .map_err(|_| auth_error("invalid Git token"))?
+        .trim_end_matches(['\r', '\n']);
+    if token.is_empty() || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
+        return Err(auth_error("invalid Git token"));
+    }
+    git2::Cred::userpass_plaintext(username, token)
+        .map_err(|_| auth_error("could not construct Git credential"))
 }
 
 #[cfg(not(feature = "vault"))]
-fn read_token(_: &str) -> Result<String, Error> {
+fn git_credential(_: &str, _: &str) -> Result<git2::Cred, Error> {
     Err(auth_error("secret-backed remotes require the vault build"))
 }
 

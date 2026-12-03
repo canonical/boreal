@@ -4,29 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-autobins = false
 
 [features]
 vault = ["boreal-sdk/read-secrets"]
 
-[[bin]]
-name = "cachy"
-path = "main.rs"
-
-[[bin]]
-name = "schema"
-path = "main.rs"
+[lib]
+path = "lib.rs"
 
 [dependencies]
-boreal-sdk.workspace = true
-enum-map = "3.1"
 futures.workspace = true
-git2 = { version = "0.21.0", features = ["https", "ssh"] }
 schemars.workspace = true
 serde.workspace = true
+serde_json = "1"
 temporalio-common.workspace = true
 temporalio-macros.workspace = true
 temporalio-sdk.workspace = true
-temporalio-workflow.workspace = true
-tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+boreal-sdk.workspace = true
+enum-map = "3.1"
+git2 = { version = "0.21.0", features = ["https", "ssh"] }
 url = "2.5"
