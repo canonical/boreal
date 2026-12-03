@@ -125,13 +125,16 @@ pub fn vault_task_queue(namespace: &str) -> String {
 
 /// Resolves the credential owner's vault from the workflow's registered task
 /// queue and deployment worker name. Pass `ctx.task_queue()`, not the run namespace.
-pub fn vault_task_queue_for(task_queue: &str, worker: &str) -> Result<String> {
+pub fn vault_task_queue_for(task_queue: &str, worker: &str) -> std::io::Result<String> {
     let owner = task_queue
         .strip_suffix(worker)
         .and_then(|s| s.strip_suffix('-'));
     match owner {
         Some(owner) if valid_name(owner) && valid_name(worker) => Ok(vault_task_queue(owner)),
-        _ => Err("workflow task queue does not match the deployed worker".into()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "workflow task queue does not match the deployed worker",
+        )),
     }
 }
 
