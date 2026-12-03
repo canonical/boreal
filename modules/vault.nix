@@ -7,6 +7,7 @@
 
 let
   cfg = config.boreal;
+  workerDirs = import ./worker-directories.nix { inherit lib; };
   vaults = lib.filterAttrs (_: user: user.vault != null) cfg.users;
   policy = (pkgs.formats.json { }).generate "boreal-vaults.json" (
     lib.mapAttrs (_: user: user.vault.grants) vaults
@@ -70,7 +71,13 @@ in
           ProtectSystem = "strict";
           ProtectProc = "invisible";
           UMask = "0077";
-        };
+        }
+        // lib.mapAttrs (_: lib.mkDefault) (
+          workerDirs.serviceConfig key {
+            state = true;
+            runtime = true;
+          }
+        );
       }
     ) vaults;
   };

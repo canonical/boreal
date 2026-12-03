@@ -14,6 +14,7 @@ let
     types
     ;
   inherit (config.networking) hostName;
+  workerDirs = import ./worker-directories.nix { inherit lib; };
 
   runtimePath = types.addCheck types.str (
     value:
@@ -221,6 +222,10 @@ in
               PrivateTmp = true;
               ProtectSystem = "strict";
               ProtectProc = "invisible";
+            }
+            // workerDirs.serviceConfig entry.key {
+              state = entry.settings.stateDirectory.enable;
+              runtime = entry.settings.runtimeDirectory.enable;
             };
           }
         ) assigned

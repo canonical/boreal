@@ -3,6 +3,7 @@
 let
   cfg = config.boreal;
   inherit (cfg) artifacts;
+  workerDirs = import ./worker-directories.nix { inherit lib; };
   storeType = lib.types.addCheck lib.types.str (
     value:
     builtins.match "(file:///[^[:space:]]+|https://[^/@?[:space:]]+([/?][^[:space:]]*)?)" value != null
@@ -58,7 +59,8 @@ in
       map (
         entry:
         let
-          runtime = "boreal-artifacts-${entry.key}";
+          inherit (entry.selected.runtimeDirectory) enable;
+          runtime = if enable then workerDirs.name entry.key else "boreal-artifacts-${entry.key}";
         in
         lib.nameValuePair "boreal-worker-${entry.key}" {
           path = [ config.nix.package ];
@@ -73,7 +75,8 @@ in
           // lib.optionalAttrs (entry.selected.artifacts == "publish" && artifacts.writeStore != null) {
             BOREAL_ARTIFACT_WRITE_STORE = artifacts.writeStore;
           };
-          serviceConfig = {
+          # Keep RUNTIME_DIRECTORY a single path when both features are enabled.
+          serviceConfig = lib.optionalAttrs (!enable) {
             RuntimeDirectory = runtime;
             RuntimeDirectoryMode = "0700";
           };

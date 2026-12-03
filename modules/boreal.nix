@@ -84,6 +84,7 @@ let
   };
 
   mkShellRc = import ./shell-rc.nix { inherit lib pkgs; };
+  workerDirs = import ./worker-directories.nix { inherit lib; };
   deploymentLabel = import ../lib/deployment-label.nix {
     source = if self == null then { } else self.sourceInfo or self;
     release = cfg.deploymentRelease;
@@ -351,6 +352,9 @@ in
                       description = "Configure Nix artifact helpers for this worker. Publish also enables reading; the cache enforces access.";
                     };
 
+                    stateDirectory.enable = mkEnableOption "a private, persistent state directory for each replica of this worker";
+                    runtimeDirectory.enable = mkEnableOption "a private, temporary runtime directory for each replica of this worker";
+
                     schedule = {
                       enable = mkOption {
                         type = types.bool;
@@ -571,7 +575,11 @@ in
                 ProtectSystem = "strict";
                 ProtectProc = "invisible";
               }
-              // workerAccount entry "worker";
+              // workerAccount entry "worker"
+              // workerDirs.serviceConfig entry.unitKey {
+                state = entry.cfg.stateDirectory.enable;
+                runtime = entry.cfg.runtimeDirectory.enable;
+              };
             };
           }) (lib.filter (entry: entry.cfg.placement.central) workerEntries)
         )

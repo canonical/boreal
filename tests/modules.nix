@@ -192,11 +192,20 @@ let
   };
   vaulted = mkHost {
     imports = [ sampleLabModule ];
-    boreal.users.alice.vault = {
-      package = vaultBin.lab-vault;
-      grants.train = [ "verify-fixture-token" ];
+    boreal.users.alice = {
+      vault = {
+        package = vaultBin.lab-vault;
+        grants.train = [ "verify-fixture-token" ];
+      };
+      workers.train = {
+        stateDirectory.enable = true;
+        runtimeDirectory.enable = true;
+      };
     };
   };
+  vaultService = vaulted.systemd.services.boreal-worker-alice-vault.serviceConfig;
+  vaultedWorker = vaulted.systemd.services.boreal-worker-alice-train.serviceConfig;
+  defaultWorker = configured.systemd.services.boreal-worker-alice-train.serviceConfig;
   invalidVault = mkHost {
     imports = [ sampleLabModule ];
     boreal.users.alice.vault = {
@@ -213,10 +222,12 @@ let
           package = trainBin.train;
           placement.peripherals = [ "compute-01" ];
           artifacts = "publish";
+          stateDirectory.enable = true;
         };
         daily = {
           package = helloBin.hello;
           artifacts = "read";
+          runtimeDirectory.enable = true;
           placement = {
             central = false;
             peripherals = [ "compute-01" ];
@@ -276,6 +287,7 @@ let
   centralServices = central.config.systemd.services;
   peripheralServices = peripheral.config.systemd.services;
   remoteWorker = peripheralServices.boreal-worker-alice-train;
+  remoteDaily = peripheralServices.boreal-worker-alice-daily;
   remotePolicy = central.config.environment.etc."boreal/remote-workers.json";
   remotePins =
     map (replica: replica.certificate)
@@ -608,10 +620,21 @@ assert import ./deployment-label.nix;
 assert !assertionFailed vaulted "Vault for alice";
 assert assertionFailed invalidVault "Vault for alice";
 assert vaulted.environment.etc."boreal/vaults.json".mode == "0400";
-assert vaulted.systemd.services.boreal-worker-alice-vault.serviceConfig.User == "alice";
-assert vaulted.systemd.services.boreal-worker-alice-train.serviceConfig.User != "alice";
-assert vaulted.systemd.services.boreal-worker-alice-train.serviceConfig.DynamicUser;
-assert vaulted.systemd.services.boreal-worker-alice-train.serviceConfig.ProtectHome;
+assert vaultService.User == "alice";
+assert
+  vaultService.StateDirectory == "boreal-worker-alice-vault"
+  && vaultService.StateDirectoryMode == "0700";
+assert
+  vaultService.RuntimeDirectory == "boreal-worker-alice-vault"
+  && vaultService.RuntimeDirectoryMode == "0700";
+assert vaultedWorker.User != "alice" && vaultedWorker.DynamicUser && vaultedWorker.ProtectHome;
+assert
+  vaultedWorker.StateDirectory == "boreal-worker-alice-train"
+  && vaultedWorker.StateDirectoryMode == "0700";
+assert
+  vaultedWorker.RuntimeDirectory == "boreal-worker-alice-train"
+  && vaultedWorker.RuntimeDirectoryMode == "0700";
+assert !(defaultWorker ? StateDirectory) && !(defaultWorker ? RuntimeDirectory);
 assert vaulted.systemd.services.boreal-worker-bob-eval.serviceConfig.User == "bob";
 assert builtins.elem "boreal-netns-worker-alice-vault.service"
   vaulted.systemd.services.boreal-broker.requires;
@@ -650,6 +673,15 @@ assert !centralServices.boreal-schedule-alice-daily.environment ? BOREAL_ARTIFAC
 assert
   !configured.systemd.services.boreal-worker-alice-train.environment ? BOREAL_ARTIFACT_RUNTIME_DIR;
 assert remoteWorker.serviceConfig.RuntimeDirectory == "boreal-artifacts-alice-train";
+assert
+  remoteWorker.serviceConfig.StateDirectory == "boreal-worker-alice-train"
+  && remoteWorker.serviceConfig.StateDirectoryMode == "0700";
+assert
+  remoteDaily.serviceConfig.RuntimeDirectory == "boreal-worker-alice-daily"
+  && remoteDaily.serviceConfig.RuntimeDirectoryMode == "0700";
+assert remoteDaily.environment.BOREAL_ARTIFACT_RUNTIME_DIR == "%t/boreal-worker-alice-daily";
+assert !(remoteDaily.serviceConfig ? StateDirectory);
+assert !(centralServices.boreal-schedule-alice-daily.serviceConfig ? RuntimeDirectory);
 assert builtins.elem "nix-daemon.socket" remoteWorker.requires;
 assert assertionFailed missingArtifactStores "boreal.artifacts.readStore";
 assert assertionFailed missingArtifactStores "boreal.artifacts.writeStore";

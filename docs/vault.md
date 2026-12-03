@@ -78,18 +78,12 @@ the workflow indefinitely.
 
 ## Stage a secret for a subprocess
 
-For a vault that calls a tool such as `rclone` with a config file, give the
-service a private runtime directory:
-
-```nix
-systemd.services.boreal-worker-alice-vault.serviceConfig = {
-  RuntimeDirectory = "boreal-vault-alice";
-  RuntimeDirectoryMode = "0700";
-};
-```
-
-In the Activity, pass that directory to `SecretBytes::stage_file`. With one
-`RuntimeDirectory`, systemd also exposes its absolute path as `RUNTIME_DIRECTORY`.
+Boreal defaults to a `0700` runtime directory and a `0700` state directory for
+each vault. Both are named `boreal-worker-<user>-vault` under their respective
+systemd base directories. For a tool such as `rclone` that needs a config file,
+pass the directory exported as `RUNTIME_DIRECTORY` to `SecretBytes::stage_file`.
+Use `STATE_DIRECTORY` for files that must survive a restart, not for staged
+secrets. Neither is shared with the ordinary worker.
 
 ```rust,ignore
 let config = SecretBytes::read("oem-rclone-config")?.stage_file(runtime_dir)?;

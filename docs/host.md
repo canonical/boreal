@@ -95,7 +95,16 @@ For user `<user>` and worker `<worker>`, Boreal isolates PostgreSQL and
 and `TEMPORAL_NAMESPACE=<user>`. Both worker and schedule executables receive
 `<worker>` as their first argument. Use `boreal_sdk::worker::task_queue(worker)`
 to derive `<user>-<worker>` from the Temporal namespace and deployed worker
- name. Do not mix differently registered worker packages on the same queue.
+name. Do not mix differently registered worker packages on the same queue.
+
+For worker-local files, set `boreal.users.<user>.workers.<worker>.stateDirectory.enable`
+for persistent state or `runtimeDirectory.enable` on the same worker for
+temporary files. Both default to off. Systemd creates `0700` directories named
+`boreal-worker-<user>-<worker>` and exports their paths as `STATE_DIRECTORY`
+and `RUNTIME_DIRECTORY`, respectively. Runtime files are removed when the
+service stops. Each central or peripheral replica has its own directories;
+they do not share files and these options do not apply to schedule units.
+Artifact-enabled workers reuse the runtime directory if it is enabled.
 
 Build the worker crate with `boreal.lib.buildRustWorker` and list every bin as
 an output, plus `schema`:
