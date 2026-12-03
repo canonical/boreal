@@ -2,17 +2,18 @@
   "nodes": {
     "boreal": {
       "inputs": {
+        "crane": "crane",
         "nixpkgs": [
           "nixpkgs"
         ],
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796279667,
-        "narHash": "sha256-vGgKBz0BZc4EXzlRhNHMD/kAhaoP7NMr2BgF9h05EF8=",
+        "lastModified": 1796370765,
+        "narHash": "sha256-iMTbilxNBwrl6qGhpA2QmbYk6CfA38Kn9vWpNd4P08Y=",
         "owner": "canonical",
         "repo": "boreal",
-        "rev": "dfb9b1caeaa0f46a5fdc45c19649a68b61a1c0c1",
+        "rev": "00b1d66f47fdd12bec27ded792f787859ed0c34e",
         "type": "github"
       },
       "original": {
@@ -22,6 +23,21 @@
       }
     },
     "crane": {
+      "locked": {
+        "lastModified": 1789760033,
+        "narHash": "sha256-jtT4yxZpR8seYnlCMMWSSPlFN92zO6ICuZ8pJrmi86k=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "73b980519cefc727a5f6cc8e5c0947a2f9be6edd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
+    "crane_2": {
       "locked": {
         "lastModified": 1789760033,
         "narHash": "sha256-jtT4yxZpR8seYnlCMMWSSPlFN92zO6ICuZ8pJrmi86k=",
@@ -54,7 +70,7 @@
     },
     "lanzaboote": {
       "inputs": {
-        "crane": "crane",
+        "crane": "crane_2",
         "nixpkgs": [
           "nixpkgs"
         ],
