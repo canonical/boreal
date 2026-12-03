@@ -218,6 +218,7 @@ let
   remoteLab = {
     boreal = {
       enable = true;
+      users.bob = { };
       users.alice.workers = {
         train = {
           package = trainBin.train;
