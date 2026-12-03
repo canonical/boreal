@@ -117,10 +117,22 @@ pub fn task_queue(worker: &str) -> Result<String> {
     task_queue_for(&options.namespace, worker)
 }
 
-/// Returns the vault task queue for a workflow's namespace. Pass `ctx.namespace()`.
+/// Returns the vault task queue for a credential owner.
 /// Set `do_not_eagerly_execute(true)` on the activity options separately.
 pub fn vault_task_queue(namespace: &str) -> String {
     format!("{namespace}-vault")
+}
+
+/// Resolves the credential owner's vault from the workflow's registered task
+/// queue and deployment worker name. Pass `ctx.task_queue()`, not the run namespace.
+pub fn vault_task_queue_for(task_queue: &str, worker: &str) -> Result<String> {
+    let owner = task_queue
+        .strip_suffix(worker)
+        .and_then(|s| s.strip_suffix('-'));
+    match owner {
+        Some(owner) if valid_name(owner) && valid_name(worker) => Ok(vault_task_queue(owner)),
+        _ => Err("workflow task queue does not match the deployed worker".into()),
+    }
 }
 
 fn task_queue_for(user: &str, worker: &str) -> Result<String> {
@@ -166,10 +178,58 @@ pub async fn run(
     };
     let queue = task_queue_for(&client.options().namespace, worker_name)?;
     let options = build_options(queue)?;
-    let mut worker = Worker::new(&runtime, client, options)?;
-    let shutdown = worker.shutdown_handle();
-    run_until_shutdown(worker.run(), stop, shutdown).await?;
-    Ok(())
+    let configured = match std::env::var("BOREAL_EXECUTION_NAMESPACES") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let namespaces = execution_namespaces(&client.options().namespace, &configured)?;
+    let workers = namespaces
+        .into_iter()
+        .map(|namespace| {
+            let mut client = client.clone();
+            client.options_mut().namespace = namespace.to_owned();
+            Worker::new(&runtime, client, options.clone())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let shutdown: Vec<_> = workers.iter().map(Worker::shutdown_handle).collect();
+    let stop_workers = || shutdown.iter().for_each(|stop| stop());
+    let mut tasks = tokio::task::JoinSet::new();
+    workers.into_iter().for_each(|mut worker| {
+        tasks.spawn(async move { worker.run().await });
+    });
+    run_until_shutdown(
+        async {
+            let mut result = Ok(());
+            while let Some(joined) = tasks.join_next().await {
+                let finished = joined
+                    .map_err(crate::Error::from)
+                    .and_then(|worker| worker.map_err(crate::Error::from));
+                if result.is_ok()
+                    && let Err(error) = finished
+                {
+                    stop_workers();
+                    result = Err(error);
+                }
+            }
+            result
+        },
+        stop,
+        stop_workers,
+    )
+    .await
+}
+
+#[cfg(unix)]
+fn execution_namespaces<'a>(owner: &'a str, configured: &'a str) -> Result<Vec<&'a str>> {
+    let mut namespaces = vec![owner];
+    for namespace in configured.split_ascii_whitespace() {
+        if !valid_name(namespace) || namespaces.contains(&namespace) {
+            return Err("invalid or duplicate Boreal execution namespace".into());
+        }
+        namespaces.push(namespace);
+    }
+    Ok(namespaces)
 }
 
 #[cfg(not(unix))]
@@ -219,9 +279,25 @@ mod tests {
     }
 
     #[test]
-    fn test_vault_task_queue_uses_workflow_namespace() {
+    fn test_vault_task_queue_uses_worker_owner() {
         assert_eq!(vault_task_queue("alice"), "alice-vault");
-        assert_eq!(vault_task_queue("local"), "local-vault");
+        assert_eq!(
+            vault_task_queue_for("team-a-image-download", "image-download").unwrap(),
+            "team-a-vault"
+        );
+        assert!(vault_task_queue_for("alice-image-download", "flash").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_execution_namespaces_validate_configuration() {
+        assert_eq!(
+            execution_namespaces("alice", "bob carol").unwrap(),
+            ["alice", "bob", "carol"]
+        );
+        for invalid in ["alice", "bob bob", "bob/path"] {
+            assert!(execution_namespaces("alice", invalid).is_err());
+        }
     }
 
     #[cfg(unix)]
