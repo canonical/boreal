@@ -23,12 +23,8 @@ struct Vault {
 }
 
 impl Vault {
-    fn stage_config(&self, share: Share) -> Result<StagedSecretFile, ActivityError> {
-        let name = match share {
-            Share::Sutton => "oem-share-sutton-rclone",
-            Share::Lyoncore => "oem-share-lyoncore-rclone",
-        };
-        SecretBytes::read(name)
+    fn stage_config(&self) -> Result<StagedSecretFile, ActivityError> {
+        SecretBytes::read("oem-share-rclone.conf")
             .map_err(|_| failure("could not read OEM share configuration"))?
             .stage_file(&self.runtime)
             .map_err(|_| failure("could not stage OEM share configuration"))
@@ -46,7 +42,7 @@ impl Vault {
     ) -> Result<Vec<Candidate>, ActivityError> {
         let directory =
             image::directory(&input.directory).ok_or_else(|| failure("invalid image directory"))?;
-        let config = self.stage_config(input.share)?;
+        let config = self.stage_config()?;
         let rclone = Rclone::new(&self.bin, config.path());
         discover(&rclone, &ctx, input.share, directory).await
     }
@@ -67,7 +63,7 @@ impl Vault {
             .as_deref()
             .ok_or_else(|| failure("download requires a workflow run"))?;
         let source = image::directory(&input.source).expect("validated source");
-        let config = self.stage_config(input.share)?;
+        let config = self.stage_config()?;
         let rclone = Rclone::new(&self.bin, config.path());
         let candidate = if image::is_iso(source) {
             let entry = rclone
@@ -217,9 +213,9 @@ fn under(directory: &str, path: &str) -> String {
 
 fn remote(share: Share, path: &str) -> String {
     if path.is_empty() {
-        format!("oem-share:{}", share.root())
+        share.root().to_owned()
     } else {
-        format!("oem-share:{}/{path}", share.root())
+        format!("{}/{path}", share.root())
     }
 }
 

@@ -16,9 +16,9 @@ pub enum Share {
 impl Share {
     pub fn root(self) -> &'static str {
         match self {
-            Self::Sutton => "releases/resolute",
+            Self::Sutton => "oem-share.sutton:releases/resolute",
             Self::Lyoncore => {
-                "github-artifacts/oem-pc-image-builder/bootstrap-resolute-generic-hwe-26.04"
+                "oem-share.lyoncore:github-artifacts/oem-pc-image-builder/bootstrap-resolute-generic-hwe-26.04"
             }
         }
     }
