@@ -1232,6 +1232,10 @@ workers:
 "
             .into(),
         );
+        users.insert(
+            "carol".into(),
+            "user: carol\npermissions: {read: false, write: false}\n".into(),
+        );
         Catalog::from_yaml(workers, &users).unwrap()
     }
 
