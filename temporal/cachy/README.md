@@ -126,6 +126,10 @@ cargo test --locked --manifest-path temporal/Cargo.toml -p cachy --lib --feature
 python3 tests/cachy-https.py
 ```
 
+With a multi-namespace Boreal SDK, pass `--delegated` to
+`tests/cachy-download.py` to run the same workflows in a different Temporal
+namespace while keeping the worker and vault queues unchanged.
+
 To also verify the packaged vault can run `rclone` without inheriting it from
 the shell, run in the same dev shell:
 

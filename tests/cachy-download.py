@@ -27,7 +27,8 @@ def wait_for(predicate):
     raise AssertionError("timed out waiting for fixture")
 
 
-def run_fixture(root, packaged_vault):
+def run_fixture(root, packaged_vault, delegated):
+    execution_namespace = "cachy-caller" if delegated else NAMESPACE
     home, runtime, spool, empty, cache = (root / name for name in ("home", "runtime", "spool", "empty", "cache"))
     for path in (home, runtime, spool, empty, cache):
         path.mkdir(mode=0o700)
@@ -95,10 +96,12 @@ exec {shlex.quote(tools['rclone'])} "$@"
         "STATE_DIRECTORY": str(spool),
         "RUNTIME_DIRECTORY": str(runtime),
     }
+    if delegated:
+        env["BOREAL_EXECUTION_NAMESPACES"] = execution_namespace
 
     def cli(*args, check=True):
         process = subprocess.run(
-            [tools["temporal"], "--address", address, "--namespace", NAMESPACE, *args],
+            [tools["temporal"], "--address", address, "--namespace", execution_namespace, *args],
             env=env, cwd=root, capture_output=True, text=True, timeout=30,
         )
         if check:
@@ -149,6 +152,8 @@ exec {shlex.quote(tools['rclone'])} "$@"
                "--port", str(port), "--namespace", NAMESPACE)
         try:
             wait_for(lambda: cli("operator", "cluster", "health", check=False).returncode == 0)
+            if delegated:
+                cli("operator", "namespace", "create")
             launch("download-worker", target / "image-download", "image-download",
                    variables=dict(env, STATE_DIRECTORY=str(cache)))
             launch("flash-worker", target / "image-flash", "image-flash")
@@ -220,6 +225,7 @@ exec {shlex.quote(tools['rclone'])} "$@"
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, help="Use the packaged vault executable")
+    parser.add_argument("--delegated", action="store_true", help="Run in a namespace other than the worker owner's; requires the multi-namespace SDK")
     options = parser.parse_args()
     vault = options.vault.absolute() if options.vault else None
     command = ["cargo", "build", "--locked", "--manifest-path", "temporal/Cargo.toml",
@@ -229,5 +235,5 @@ if __name__ == "__main__":
     subprocess.run(command, cwd=ROOT, check=True)
     preferred = Path(os.environ.get("TMPDIR", "/tmp")) / "opencode"
     with tempfile.TemporaryDirectory(prefix="cachy-download-", dir=preferred if preferred.is_dir() else None) as temp:
-        run_fixture(Path(temp).resolve(), vault)
+        run_fixture(Path(temp).resolve(), vault, options.delegated)
     print("Cachy download smoke test passed")
