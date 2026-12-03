@@ -194,30 +194,32 @@ pub async fn run(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let shutdown: Vec<_> = workers.iter().map(Worker::shutdown_handle).collect();
     let stop_workers = || shutdown.iter().for_each(|stop| stop());
+    let local = tokio::task::LocalSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     workers.into_iter().for_each(|mut worker| {
-        tasks.spawn(async move { worker.run().await });
+        tasks.spawn_local_on(async move { worker.run().await }, &local);
     });
-    run_until_shutdown(
-        async {
-            let mut result = Ok(());
-            while let Some(joined) = tasks.join_next().await {
-                let finished = joined
-                    .map_err(crate::Error::from)
-                    .and_then(|worker| worker.map_err(crate::Error::from));
-                if result.is_ok()
-                    && let Err(error) = finished
-                {
-                    stop_workers();
-                    result = Err(error);
+    local
+        .run_until(run_until_shutdown(
+            async {
+                let mut result = Ok(());
+                while let Some(joined) = tasks.join_next().await {
+                    let finished = joined
+                        .map_err(crate::Error::from)
+                        .and_then(|worker| worker.map_err(crate::Error::from));
+                    if result.is_ok()
+                        && let Err(error) = finished
+                    {
+                        stop_workers();
+                        result = Err(error);
+                    }
                 }
-            }
-            result
-        },
-        stop,
-        stop_workers,
-    )
-    .await
+                result
+            },
+            stop,
+            stop_workers,
+        ))
+        .await
 }
 
 #[cfg(unix)]
