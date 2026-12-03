@@ -44,7 +44,8 @@ of the Boreal input does not affect that downstream identity.
   `boreal-broker` binds:
   - `/run/boreal/broker.sock` (`0660 boreal-broker:boreal`) for `boreal-shell`.
     Every request is authenticated using kernel `SO_PEERCRED` (`UID -> passwd`),
-    never a caller-supplied username. Before acting on an existing execution,
+    never a caller-supplied username. SSH starts use the caller's namespace
+    and the selected worker's queue. Before acting on an existing execution,
     `boreal-broker` describes the workflow, resolves its task queue back to the
     configured worker and verifies `workflow` matches the registered schema.
     `cancel` and `send-message` target the verified `run_id`, not whoever next
@@ -65,12 +66,14 @@ of the Boreal input does not affect that downstream identity.
   `ListScheduleMatchingTimes`) when the target namespace, task queue, and
   `workflow` match a registered worker and
   `/etc/boreal/users/<owner>/perms.yaml` grants the listener owner `write`
-  (start, cancel, and schedule mutation) or `read` (history and cross-namespace
+  (start and schedule mutation) or `read` (history and cross-namespace
   describe). List, count, and matching-times stay in the listener owner's
   namespace. Caller identity is the per-worker listener binding, never the
   `temporal-namespace` header or request namespace.
-  Cross-namespace child-workflow commands, external signals, and external
-  cancels stay denied. The worker gate does not expose client messaging RPCs;
+  Only the namespace owner may cancel by client RPC. Children remain in the
+  parent's namespace; cross-owner child routes need exact source-worker,
+  queue, and workflow-type grants. A worker serving a foreign namespace cannot
+  issue external signals or cancellations there. The gate does not expose client messaging RPCs;
   query task completion is a worker response, not permission to issue a query.
   Standalone query leases count toward drain but cannot qualify a worker to
   admit new workflow starts. Permitted starts are recorded for updater drain; a closed
@@ -79,8 +82,11 @@ of the Boreal input does not affect that downstream identity.
   update, an unpause, a trigger, and a backfill are rejected while the gate is
   closed, with no inflight exception. Pause, delete, and a paused create stay
   allowed. Create and update clamp `catchup_window` to 60 seconds, and a
-  backfill wider than 24 hours is rejected. Polling RPCs still require
-  `namespace == <user>` and `task_queue == <user>-<worker>`.
+  backfill wider than 24 hours is rejected. Polling requires the authenticated
+  worker's exact queue and either its home namespace or one declared in
+  `executionNamespaces`. When delegated queues are enabled, task tokens are
+  checked against the namespace and queue before completion. Vault operations
+  still use the worker owner's vault, independent of the run owner.
 
 Optional [peripheral replicas](remote-workers.md) reach the same broker gate
 over mutual TLS instead of a worker loopback listener. Their exact enrolled

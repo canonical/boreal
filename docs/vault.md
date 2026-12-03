@@ -1,6 +1,8 @@
 # Central vault activities
 
-Each opted-in user has one activity-only `<user>-vault` queue on central.
+Each opted-in user has one activity-only `<user>-vault` queue on central. The
+vault polls that queue in its owner's namespace and in the additional
+namespaces served by its granted workers.
 Ordinary replicas still share their original queues. Workflows schedule named
 operations on the vault and receive only non-secret results. Neither the
 broker nor Temporal reads credentials. There is deliberately no get-secret
@@ -63,12 +65,14 @@ in {
 `grants.greet` allows `alice-greet` (central replica and enrolled peripherals)
 to schedule exactly `verify-demo-token`. Share the activity definition with the
 workflow package, not its implementation. Use Temporal's standard activity
-options builder and derive the queue from the workflow context, not process
-configuration or workflow input:
+options builder and derive the credential owner from the deployed task queue,
+not the run namespace, process configuration, or workflow input:
 
 ```rust,ignore
+let queue = boreal_sdk::worker::vault_task_queue_for(ctx.task_queue(), "greet")
+    .map_err(ApplicationFailure::new)?;
 let options = ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(10))
-    .task_queue(boreal_sdk::worker::vault_task_queue(ctx.namespace()))
+    .task_queue(queue)
     .do_not_eagerly_execute(true)
     .build();
 ```

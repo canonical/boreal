@@ -448,7 +448,7 @@ fn complete_launch(mut launch: Launch, ctx: &Context) -> Result<Option<Action>, 
             let names: Vec<_> = policy
                 .workers()
                 .keys()
-                .filter(|worker| ctx.catalog().can_write(ctx.caller(), &owner, worker))
+                .filter(|worker| ctx.catalog().can_start(ctx.caller(), &owner, worker))
                 .cloned()
                 .collect();
             let Some(worker) = form::choose("Worker", &names)? else {

@@ -68,6 +68,15 @@ impl Policy {
         self.owners.contains_key(owner)
     }
 
+    pub fn can_poll(&self, catalog: &Catalog, owner: &str, namespace: &str) -> bool {
+        self.owners.get(owner).is_some_and(|grants| {
+            owner == namespace
+                || grants.keys().any(|worker| {
+                    catalog.can_poll_worker(owner, &format!("{owner}-{worker}"), namespace)
+                })
+        })
+    }
+
     pub fn allows(&self, owner: &str, from: &str, to: &str, operation: &str) -> bool {
         to.strip_suffix(SUFFIX) == Some(owner)
             && from

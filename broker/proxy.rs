@@ -15,7 +15,7 @@ use prost::Message;
 use temporalio_common::protos::temporal::api::{
     command::v1::command::Attributes as CommandAttrs,
     common::v1::WorkflowExecution,
-    enums::v1::TaskQueueKind,
+    enums::v1::{TaskQueueKind, WorkflowIdConflictPolicy, WorkflowIdReusePolicy},
     schedule::v1::{
         BackfillRequest, Schedule, SchedulePatch, schedule_action::Action as ScheduleActionKind,
     },
@@ -298,6 +298,7 @@ enum PostTrack {
 
 struct GatePermit {
     track: PostTrack,
+    task_namespace: Option<String>,
     rewritten: Option<Vec<u8>>,
     admit: Option<(String, String)>,
     finish_remote: Option<(RemoteTaskKind, Vec<u8>)>,
@@ -307,6 +308,7 @@ struct GatePermit {
 fn permit(track: PostTrack) -> GatePermit {
     GatePermit {
         track,
+        task_namespace: None,
         rewritten: None,
         admit: None,
         finish_remote: None,
@@ -340,7 +342,8 @@ async fn authorize_worker_request(
     let remote = *remote;
     let vault_worker = vault.contains(&binding.task_queue);
     let vault_enabled = vault.has_vault(&binding.owner);
-    let scope_sticky = remote || vault_enabled;
+    let shared = catalog.has_delegated_workers();
+    let scope_sticky = remote || vault_enabled || shared;
     let deny = |msg: &str| (7u8, msg.to_owned());
     let bad = |msg: &str| (3u8, msg.to_owned());
 
@@ -368,30 +371,37 @@ async fn authorize_worker_request(
         ));
     }
 
-    let has_lease = |token: &[u8], kind| {
+    let has_lease = |ns: &str, token: &[u8], kind| {
         if remote {
-            coordinator.has_remote_lease(token, &binding.owner, &binding.task_queue, kind)
+            coordinator.has_remote_lease(token, ns, &binding.task_queue, kind)
         } else {
-            coordinator.has_local_lease(token, &binding.owner, &binding.task_queue, kind)
+            coordinator.has_local_lease(token, ns, &binding.task_queue, kind)
         }
     };
 
     let check_ns = |ns: &str| -> Result<(), (u8, String)> {
         header_matches(header_ns, ns)?;
-        if ns == binding.owner {
+        let allowed = if vault_worker {
+            vault.can_poll(catalog, &binding.owner, ns)
+        } else {
+            ns == binding.owner || catalog.can_poll_worker(&binding.owner, &binding.task_queue, ns)
+        };
+        if allowed {
             Ok(())
         } else {
             Err(deny("worker cross-namespace access denied"))
         }
     };
 
-    let completion = |token: Vec<u8>,
+    let completion = |namespace: &str,
+                      token: Vec<u8>,
                       kind: RemoteTaskKind,
                       terminal: bool|
      -> Result<GatePermit, (u8, String)> {
         let mut permit = permit(PostTrack::None);
+        permit.task_namespace = Some(namespace.to_owned());
         if remote {
-            if !coordinator.has_remote_lease(&token, &binding.owner, &binding.task_queue, kind) {
+            if !has_lease(namespace, &token, kind) {
                 // This could also be a retry of an already accepted completion.
                 return Err((
                     5,
@@ -401,9 +411,9 @@ async fn authorize_worker_request(
             if terminal {
                 permit.finish_remote = Some((kind, token));
             }
-        } else if vault_worker {
-            if !has_lease(&token, kind) {
-                return Err(deny("vault activity token was not delivered by this gate"));
+        } else if vault_worker || shared {
+            if !has_lease(namespace, &token, kind) {
+                return Err((5, "task token was not delivered by this gate".into()));
             }
             if terminal {
                 permit.finish_local = Some(token);
@@ -430,7 +440,7 @@ async fn authorize_worker_request(
         ));
     }
 
-    if vault_enabled
+    if (vault_enabled || shared)
         && matches!(
             method,
             "RecordActivityTaskHeartbeatById"
@@ -472,6 +482,7 @@ async fn authorize_worker_request(
                 return Err(deny("worker task_queue access denied"));
             }
             let mut permit = permit(PostTrack::PollWorkflow);
+            permit.task_namespace = Some(req.namespace.clone());
             if scope_sticky {
                 req.worker_control_task_queue.clear();
                 permit.rewritten = Some(req.encode_to_vec());
@@ -486,12 +497,13 @@ async fn authorize_worker_request(
                 return Err(bad("missing task_queue"));
             };
             if tq.name != binding.task_queue
-                || ((remote || vault_worker) && tq.kind() == TaskQueueKind::Sticky)
+                || ((scope_sticky || vault_worker) && tq.kind() == TaskQueueKind::Sticky)
             {
                 return Err(deny("worker activity task_queue access denied"));
             }
             let mut permit = permit(PostTrack::PollActivity);
-            if remote || vault_worker {
+            permit.task_namespace = Some(req.namespace.clone());
+            if scope_sticky || vault_worker {
                 req.worker_control_task_queue.clear();
                 permit.rewritten = Some(req.encode_to_vec());
             }
@@ -501,6 +513,9 @@ async fn authorize_worker_request(
             let req = PollNexusTaskQueueRequest::decode(payload)
                 .map_err(|_| bad("invalid PollNexusTaskQueueRequest"))?;
             check_ns(&req.namespace)?;
+            if req.namespace != binding.owner {
+                return Err(deny("Nexus is not enabled for delegated workers"));
+            }
             let Some(tq) = req.task_queue.as_ref() else {
                 return Err(bad("missing task_queue"));
             };
@@ -513,6 +528,17 @@ async fn authorize_worker_request(
             let mut req = RespondWorkflowTaskCompletedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondWorkflowTaskCompletedRequest"))?;
             check_ns(&req.namespace)?;
+            let mut permit = if remote || shared {
+                completion(
+                    &req.namespace,
+                    req.task_token.clone(),
+                    RemoteTaskKind::Workflow,
+                    !req.intermediate_page,
+                )?
+            } else {
+                permit(PostTrack::None)
+            };
+            let delegated = req.namespace != binding.owner;
             let mut child_keys = Vec::new();
             for cmd in &mut req.commands {
                 match &mut cmd.attributes {
@@ -524,37 +550,68 @@ async fn authorize_worker_request(
                         {
                             return Err(deny("vault queues do not run workflows"));
                         }
-                        if !attr.namespace.is_empty() && attr.namespace != binding.owner {
+                        if !attr.namespace.is_empty() && attr.namespace != req.namespace {
                             return Err(deny("cross-namespace child workflow denied"));
                         }
                         if attr.workflow_id.starts_with("temporal-sys-") {
                             return Err(deny("reserved temporal-sys- child workflow ID denied"));
                         }
+                        if attr.workflow_id_reuse_policy()
+                            == WorkflowIdReusePolicy::TerminateIfRunning
+                        {
+                            return Err(deny("a child start cannot terminate an existing run"));
+                        }
+                        let queue = attr.task_queue.as_ref().map_or("", |q| q.name.as_str());
+                        let effective_queue = if queue.is_empty() {
+                            binding.task_queue.as_str()
+                        } else {
+                            queue
+                        };
+                        let workflow_type = attr
+                            .workflow_type
+                            .as_ref()
+                            .map_or("", |ty| ty.name.as_str());
+                        if attr
+                            .task_queue
+                            .as_ref()
+                            .is_some_and(|q| q.kind() == TaskQueueKind::Sticky)
+                            || !catalog.can_start_child(
+                                &binding.task_queue,
+                                &req.namespace,
+                                effective_queue,
+                                workflow_type,
+                            )
+                        {
+                            return Err(deny("child workflow route denied"));
+                        }
                         if !attr.workflow_id.is_empty() {
                             child_keys.push(TrackedKey {
-                                namespace: binding.owner.clone(),
+                                namespace: req.namespace.clone(),
                                 workflow_id: attr.workflow_id.clone(),
                                 run_id: None,
                             });
                         }
                     }
                     Some(CommandAttrs::SignalExternalWorkflowExecutionCommandAttributes(attr))
-                        if !attr.namespace.is_empty() && attr.namespace != binding.owner =>
+                        if delegated
+                            || (!attr.namespace.is_empty() && attr.namespace != req.namespace) =>
                     {
                         return Err(deny("cross-namespace external signal denied"));
                     }
                     Some(
                         CommandAttrs::RequestCancelExternalWorkflowExecutionCommandAttributes(attr),
-                    ) if !attr.namespace.is_empty() && attr.namespace != binding.owner => {
+                    ) if delegated
+                        || (!attr.namespace.is_empty() && attr.namespace != req.namespace) =>
+                    {
                         return Err(deny("cross-namespace external cancel denied"));
                     }
-                    Some(CommandAttrs::ContinueAsNewWorkflowExecutionCommandAttributes(attr))
-                        if attr
-                            .task_queue
-                            .as_ref()
-                            .is_some_and(|q| crate::vault::reserved_queue(&q.name)) =>
-                    {
-                        return Err(deny("vault queues do not run workflows"));
+                    Some(CommandAttrs::ContinueAsNewWorkflowExecutionCommandAttributes(attr)) => {
+                        if attr.task_queue.as_ref().is_some_and(|q| {
+                            q.kind() == TaskQueueKind::Sticky
+                                || (!q.name.is_empty() && q.name != binding.task_queue)
+                        }) {
+                            return Err(deny("continue-as-new must stay on the worker queue"));
+                        }
                     }
                     Some(CommandAttrs::ScheduleActivityTaskCommandAttributes(attr)) => {
                         if let Some(queue) = attr
@@ -573,29 +630,39 @@ async fn authorize_worker_request(
                                     &queue.name,
                                     operation,
                                 )
-                                || !has_lease(&req.task_token, RemoteTaskKind::Workflow)
+                                || !has_lease(
+                                    &req.namespace,
+                                    &req.task_token,
+                                    RemoteTaskKind::Workflow,
+                                )
                             {
                                 return Err(deny(
                                     "vault activity is not permitted for this workflow task",
                                 ));
                             }
                             attr.request_eager_execution = false;
-                        } else if remote {
-                            attr.request_eager_execution = false;
+                        } else {
+                            if shared
+                                && attr.task_queue.as_ref().is_some_and(|q| {
+                                    q.kind() == TaskQueueKind::Sticky
+                                        || (!q.name.is_empty() && q.name != binding.task_queue)
+                                })
+                            {
+                                return Err(deny(
+                                    "activities must use the worker queue or a granted vault operation",
+                                ));
+                            }
+                            if scope_sticky {
+                                attr.request_eager_execution = false;
+                            }
                         }
+                    }
+                    Some(CommandAttrs::ScheduleNexusOperationCommandAttributes(_)) if delegated => {
+                        return Err(deny("Nexus is not enabled for delegated workers"));
                     }
                     _ => {}
                 }
             }
-            let mut permit = if remote {
-                completion(
-                    req.task_token.clone(),
-                    RemoteTaskKind::Workflow,
-                    !req.intermediate_page,
-                )?
-            } else {
-                permit(PostTrack::None)
-            };
             if scope_sticky {
                 if let Some(tq) = req
                     .sticky_attributes
@@ -613,7 +680,7 @@ async fn authorize_worker_request(
             }
             if !child_keys.is_empty() {
                 let tracked = coordinator.track_runs(child_keys);
-                if remote {
+                if remote || shared {
                     tracked.map_err(|e| (13, e.detail()))?;
                 }
             }
@@ -628,17 +695,22 @@ async fn authorize_worker_request(
             let req = RespondWorkflowTaskFailedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondWorkflowTaskFailedRequest"))?;
             check_ns(&req.namespace)?;
-            completion(req.task_token, RemoteTaskKind::Workflow, true)
+            completion(
+                &req.namespace,
+                req.task_token,
+                RemoteTaskKind::Workflow,
+                true,
+            )
         }
         "RespondQueryTaskCompleted" => {
             let req = RespondQueryTaskCompletedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondQueryTaskCompletedRequest"))?;
             check_ns(&req.namespace)?;
-            if remote {
-                completion(req.task_token, RemoteTaskKind::Query, true)
+            if remote || shared {
+                completion(&req.namespace, req.task_token, RemoteTaskKind::Query, true)
             } else {
                 let mut permit = permit(PostTrack::None);
-                if has_lease(&req.task_token, RemoteTaskKind::Query) {
+                if has_lease(&req.namespace, &req.task_token, RemoteTaskKind::Query) {
                     permit.finish_local = Some(req.task_token);
                 }
                 Ok(permit)
@@ -648,7 +720,9 @@ async fn authorize_worker_request(
             let req = RecordActivityTaskHeartbeatRequest::decode(payload)
                 .map_err(|_| bad("invalid RecordActivityTaskHeartbeatRequest"))?;
             check_ns(&req.namespace)?;
-            if vault_worker && !has_lease(&req.task_token, RemoteTaskKind::Activity) {
+            if (vault_worker || shared || remote)
+                && !has_lease(&req.namespace, &req.task_token, RemoteTaskKind::Activity)
+            {
                 return Err(deny("vault activity token was not delivered by this gate"));
             }
             Ok(permit(PostTrack::None))
@@ -663,7 +737,12 @@ async fn authorize_worker_request(
             let req = RespondActivityTaskCompletedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondActivityTaskCompletedRequest"))?;
             check_ns(&req.namespace)?;
-            completion(req.task_token, RemoteTaskKind::Activity, true)
+            completion(
+                &req.namespace,
+                req.task_token,
+                RemoteTaskKind::Activity,
+                true,
+            )
         }
         "RespondActivityTaskCompletedById" => {
             let req = RespondActivityTaskCompletedByIdRequest::decode(payload)
@@ -675,7 +754,12 @@ async fn authorize_worker_request(
             let req = RespondActivityTaskFailedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondActivityTaskFailedRequest"))?;
             check_ns(&req.namespace)?;
-            completion(req.task_token, RemoteTaskKind::Activity, true)
+            completion(
+                &req.namespace,
+                req.task_token,
+                RemoteTaskKind::Activity,
+                true,
+            )
         }
         "RespondActivityTaskFailedById" => {
             let req = RespondActivityTaskFailedByIdRequest::decode(payload)
@@ -687,7 +771,12 @@ async fn authorize_worker_request(
             let req = RespondActivityTaskCanceledRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondActivityTaskCanceledRequest"))?;
             check_ns(&req.namespace)?;
-            completion(req.task_token, RemoteTaskKind::Activity, true)
+            completion(
+                &req.namespace,
+                req.task_token,
+                RemoteTaskKind::Activity,
+                true,
+            )
         }
         "RespondActivityTaskCanceledById" => {
             let req = RespondActivityTaskCanceledByIdRequest::decode(payload)
@@ -698,13 +787,19 @@ async fn authorize_worker_request(
         "RespondNexusTaskCompleted" => {
             let req = RespondNexusTaskCompletedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondNexusTaskCompletedRequest"))?;
-            check_ns(&req.namespace)?;
+            header_matches(header_ns, &req.namespace)?;
+            if req.namespace != binding.owner {
+                return Err(deny("Nexus is not enabled for delegated workers"));
+            }
             Ok(permit(PostTrack::None))
         }
         "RespondNexusTaskFailed" => {
             let req = RespondNexusTaskFailedRequest::decode(payload)
                 .map_err(|_| bad("invalid RespondNexusTaskFailedRequest"))?;
-            check_ns(&req.namespace)?;
+            header_matches(header_ns, &req.namespace)?;
+            if req.namespace != binding.owner {
+                return Err(deny("Nexus is not enabled for delegated workers"));
+            }
             Ok(permit(PostTrack::None))
         }
         "GetWorkflowExecutionHistory" => {
@@ -718,7 +813,7 @@ async fn authorize_worker_request(
                 .execution
                 .as_ref()
                 .ok_or_else(|| deny("worker history access denied"))?;
-            if execution.workflow_id.is_empty() {
+            if execution.workflow_id.is_empty() || (shared && execution.run_id.is_empty()) {
                 return Err(deny("worker history access denied"));
             }
             let info = describe_execution(
@@ -728,6 +823,15 @@ async fn authorize_worker_request(
                 &execution.run_id,
             )
             .await?;
+            if catalog.can_poll_worker(&binding.owner, &binding.task_queue, &req.namespace)
+                && info.task_queue == binding.task_queue
+                && info
+                    .execution
+                    .as_ref()
+                    .is_some_and(|run| run.run_id == execution.run_id && !run.run_id.is_empty())
+            {
+                return Ok(permit(PostTrack::None));
+            }
             authorize_described(
                 catalog,
                 &binding.owner,
@@ -744,7 +848,7 @@ async fn authorize_worker_request(
             header_matches(header_ns, &req.namespace)?;
             authorize_start(catalog, &binding.owner, &req)?;
             let mut permit = permit(PostTrack::StartWorkflow);
-            if remote || vault.has_vault(&req.namespace) {
+            if remote || shared || vault.has_vault(&req.namespace) {
                 req.request_eager_execution = false;
                 permit.rewritten = Some(req.encode_to_vec());
             }
@@ -755,6 +859,9 @@ async fn authorize_worker_request(
             let req = RequestCancelWorkflowExecutionRequest::decode(payload)
                 .map_err(|_| bad("invalid RequestCancelWorkflowExecutionRequest"))?;
             header_matches(header_ns, &req.namespace)?;
+            if req.namespace != binding.owner {
+                return Err(deny("only the run owner can cancel"));
+            }
             let execution = req
                 .workflow_execution
                 .as_ref()
@@ -1019,6 +1126,7 @@ fn authorize_create_schedule(
     ));
     Ok(GatePermit {
         track: PostTrack::None,
+        task_namespace: None,
         rewritten: Some(req.encode_to_vec()),
         admit,
         finish_remote: None,
@@ -1159,6 +1267,7 @@ async fn authorize_update_schedule(
     ));
     Ok(GatePermit {
         track: PostTrack::None,
+        task_namespace: None,
         rewritten: Some(req.encode_to_vec()),
         admit,
         finish_remote: None,
@@ -1198,6 +1307,7 @@ async fn authorize_patch_schedule(
     });
     Ok(GatePermit {
         track: PostTrack::None,
+        task_namespace: None,
         rewritten: None,
         admit,
         finish_remote: None,
@@ -1270,6 +1380,7 @@ async fn authorize_describe_schedule(
     Ok(permit(PostTrack::None))
 }
 
+#[allow(deprecated)]
 fn authorize_start(
     catalog: &Catalog,
     caller: &str,
@@ -1278,6 +1389,12 @@ fn authorize_start(
     let deny = |msg: &str| (7u8, msg.to_owned());
     if catalog::validate_workflow_id(&req.workflow_id).is_err() {
         return Err(deny("worker start denied"));
+    }
+    if caller != req.namespace
+        && (req.workflow_id_conflict_policy() == WorkflowIdConflictPolicy::TerminateExisting
+            || req.workflow_id_reuse_policy() == WorkflowIdReusePolicy::TerminateIfRunning)
+    {
+        return Err(deny("only the run owner can terminate a conflicting run"));
     }
     let Some(task_queue) = req.task_queue.as_ref() else {
         return Err(deny("worker start denied"));
@@ -1334,11 +1451,10 @@ fn authorize_described(
     else {
         return Err(deny());
     };
-    let allowed = if write {
-        catalog.can_write(caller, namespace, verified.worker.name())
-    } else {
-        catalog.can_read(caller, namespace, verified.worker.name())
-    };
+    let allowed = caller == namespace
+        || (!write
+            && verified.owner == namespace
+            && catalog.can_read(caller, namespace, verified.worker.name()));
     if !allowed {
         return Err(deny());
     }
@@ -1494,13 +1610,17 @@ async fn handle_worker_rpc(req: Request<Incoming>, gate: Arc<WorkerGate>) -> Res
             return grpc_error(12, "unsupported grpc-encoding: only identity is supported");
         }
     }
-    let header_ns = match req.headers().get("temporal-namespace") {
+    let mut namespace_headers = req.headers().get_all("temporal-namespace").iter();
+    let header_ns = match namespace_headers.next() {
         Some(value) => match value.to_str() {
             Ok(text) => Some(text.to_owned()),
             Err(_) => return grpc_error(3, "invalid temporal-namespace header"),
         },
         None => None,
     };
+    if namespace_headers.next().is_some() {
+        return grpc_error(3, "duplicate temporal-namespace header");
+    }
 
     let (parts, incoming) = req.into_parts();
     let Ok(collected) = Limited::new(incoming, MAX_GRPC_BODY_BYTES).collect().await else {
@@ -1625,8 +1745,10 @@ async fn forward_worker_rpc(
         .uri()
         .path()
         .ends_with("/RespondWorkflowTaskCompleted");
-    let hide_worker_commands = (remote || vault.has_vault(&binding.owner))
+    let shared = gate.catalog.has_delegated_workers();
+    let hide_worker_commands = (remote || shared || vault.has_vault(&binding.owner))
         && out_req.uri().path().ends_with("/DescribeNamespace");
+    let task_namespace = permit.task_namespace.as_deref().unwrap_or(&binding.owner);
     let upstream_call = async {
         let (parts, body) = upstream.send(out_req).await?.into_parts();
         let buffered = Limited::new(body, MAX_GRPC_BODY_BYTES)
@@ -1727,7 +1849,7 @@ async fn forward_worker_rpc(
                         kind,
                         &binding.task_queue,
                         TrackedKey {
-                            namespace: binding.owner.clone(),
+                            namespace: task_namespace.to_owned(),
                             workflow_id,
                             run_id: Some(run_id),
                         },
@@ -1737,7 +1859,7 @@ async fn forward_worker_rpc(
                 } else {
                     coordinator.record_lease(
                         token,
-                        &binding.owner,
+                        task_namespace,
                         &binding.task_queue,
                         kind,
                         &workflow_id,
@@ -1750,7 +1872,7 @@ async fn forward_worker_rpc(
         }
     }
 
-    if remote && is_workflow_completion && remote_success {
+    if (remote || shared) && is_workflow_completion && remote_success {
         let decoded = unpack_unary_grpc(&resp_bytes)
             .ok()
             .and_then(|bytes| RespondWorkflowTaskCompletedResponse::decode(bytes).ok());
@@ -1759,7 +1881,7 @@ async fn forward_worker_rpc(
         {
             // This was not a permitted pickup route; never forward
             // a task from an incompatible upstream implementation.
-            return grpc_error(13, "unexpected remote workflow completion response");
+            return grpc_error(13, "unexpected eager workflow or activity task");
         }
     }
 
@@ -1769,7 +1891,7 @@ async fn forward_worker_rpc(
         // but transport errors and other ambiguous failures do not.
         if (remote_success || (resp_parts.status == StatusCode::OK && status.0 == 5))
             && let Err(e) =
-                coordinator.finish_remote_lease(&token, &binding.owner, &binding.task_queue, kind)
+                coordinator.finish_remote_lease(&token, task_namespace, &binding.task_queue, kind)
         {
             return grpc_error(13, &e.detail());
         }
@@ -2162,7 +2284,7 @@ mod tests {
             },
             upstream_addr,
             Arc::clone(&coord),
-            Arc::new(Catalog::from_yaml("", &std::collections::BTreeMap::new()).unwrap()),
+            Arc::new(Catalog::mock()),
             Arc::default(),
         ));
 
@@ -2203,7 +2325,7 @@ mod tests {
         // Cross-namespace poll must fail with PermissionDenied.
         let err = client
             .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
-                namespace: "bob".into(),
+                namespace: "carol".into(),
                 task_queue: Some(TaskQueue {
                     name: "bob-greet".into(),
                     kind: TaskQueueKind::Normal as i32,
@@ -2403,6 +2525,193 @@ workers:
     }
 
     #[tokio::test]
+    async fn test_delegated_tasks_are_bound_to_namespace_queue_and_vault_owner() {
+        use temporalio_common::protos::temporal::api::{
+            command::v1::ScheduleActivityTaskCommandAttributes,
+            common::v1::{ActivityType, WorkflowType},
+            taskqueue::v1::TaskQueue,
+        };
+
+        let catalog = Arc::new(Catalog::from_yaml(
+            "suite: {workflow: Suite}\ndownload: {workflow: Download}\n",
+            &[
+                ("alice".into(), "user: alice\npermissions: {read: false, write: false}\nworkers:\n  suite:\n    package: suite\n    permissions: {read: false, write: false}\n    child_workflows: {download/team-a: [Download]}\n".into()),
+                ("team-a".into(), "user: team-a\npermissions: {read: false, write: false}\nworkers:\n  download:\n    package: download\n    permissions: {read: false, write: [alice]}\n    execution_namespaces: [alice]\n".into()),
+            ].into(),
+        ).unwrap());
+        let vault = Arc::new(
+            crate::vault::Policy::new(
+                serde_json::from_str(
+                    r#"{"team-a":{"download":["transfer"]},"alice":{"suite":["report"]}}"#,
+                )
+                .unwrap(),
+                &catalog,
+            )
+            .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = Arc::new(Coordinator::open(dir.path(), true).unwrap());
+        let gate = |owner: &str, queue: &str| WorkerGate {
+            binding: Arc::new(WorkerBinding {
+                owner: owner.into(),
+                task_queue: queue.into(),
+            }),
+            upstream: Arc::new(UpstreamPool::new("unused".into())),
+            catalog: Arc::clone(&catalog),
+            coordinator: Arc::clone(&coordinator),
+            remote: false,
+            vault: Arc::clone(&vault),
+        };
+        let queue = |name: &str| {
+            Some(TaskQueue {
+                name: name.into(),
+                ..Default::default()
+            })
+        };
+        let download = gate("team-a", "team-a-download");
+        for (namespace, name, allowed) in [
+            ("alice", "team-a-download", true),
+            ("other", "team-a-download", false),
+            ("alice", "alice-suite", false),
+        ] {
+            let poll = PollWorkflowTaskQueueRequest {
+                namespace: namespace.into(),
+                task_queue: queue(name),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let result = authorize_worker_request(
+                "PollWorkflowTaskQueue",
+                &poll,
+                Some(namespace),
+                &download,
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed);
+            if let Ok(permit) = result {
+                assert_eq!(permit.task_namespace.as_deref(), Some("alice"));
+            }
+        }
+        let vault_gate = gate("team-a", "team-a-vault");
+        for (namespace, name, allowed) in [
+            ("alice", "team-a-vault", true),
+            ("alice", "alice-vault", false),
+            ("other", "team-a-vault", false),
+        ] {
+            let poll = PollActivityTaskQueueRequest {
+                namespace: namespace.into(),
+                task_queue: queue(name),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            assert_eq!(
+                authorize_worker_request("PollActivityTaskQueue", &poll, None, &vault_gate)
+                    .await
+                    .is_ok(),
+                allowed
+            );
+        }
+        coordinator.record_lease(
+            vec![1],
+            "alice",
+            "alice-suite",
+            RemoteTaskKind::Workflow,
+            "suite",
+            "parent-run",
+        );
+        coordinator.record_lease(
+            vec![2],
+            "alice",
+            "team-a-download",
+            RemoteTaskKind::Workflow,
+            "child",
+            "child-run",
+        );
+        let complete = |token, attributes| {
+            RespondWorkflowTaskCompletedRequest {
+                namespace: "alice".into(),
+                task_token: vec![token],
+                commands: vec![Command {
+                    attributes: Some(attributes),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        for (token, destination, ty, allowed) in [
+            (1, "team-a-download", "Download", true),
+            (1, "team-a-download", "Suite", false),
+            (2, "alice-suite", "Suite", false),
+        ] {
+            let source = if token == 1 {
+                gate("alice", "alice-suite")
+            } else {
+                gate("team-a", "team-a-download")
+            };
+            let attributes = CommandAttrs::StartChildWorkflowExecutionCommandAttributes(
+                StartChildWorkflowExecutionCommandAttributes {
+                    task_queue: queue(destination),
+                    workflow_type: Some(WorkflowType { name: ty.into() }),
+                    workflow_id: "delegate-1".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                authorize_worker_request(
+                    "RespondWorkflowTaskCompleted",
+                    &complete(token, attributes),
+                    None,
+                    &source
+                )
+                .await
+                .is_ok(),
+                allowed
+            );
+        }
+        assert!(
+            coordinator
+                .tracked_runs_snapshot()
+                .iter()
+                .any(|key| key.namespace == "alice" && key.workflow_id == "delegate-1")
+        );
+        for (token, destination, operation, allowed) in [
+            (2, "team-a-vault", "transfer", true),
+            (2, "alice-vault", "report", false),
+            (1, "team-a-vault", "transfer", false),
+            (2, "alice-suite", "transfer", false),
+        ] {
+            let attributes = CommandAttrs::ScheduleActivityTaskCommandAttributes(
+                ScheduleActivityTaskCommandAttributes {
+                    task_queue: queue(destination),
+                    activity_type: Some(ActivityType {
+                        name: operation.into(),
+                    }),
+                    request_eager_execution: true,
+                    ..Default::default()
+                },
+            );
+            let result = authorize_worker_request(
+                "RespondWorkflowTaskCompleted",
+                &complete(token, attributes),
+                None,
+                &download,
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed);
+            if let Ok(permit) = result {
+                let forwarded = RespondWorkflowTaskCompletedRequest::decode(
+                    permit.rewritten.as_deref().unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(&forwarded.commands[0].attributes, Some(CommandAttrs::ScheduleActivityTaskCommandAttributes(a)) if !a.request_eager_execution)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_vault_authorizes_the_operation_and_delivered_workflow_task() {
         use temporalio_common::protos::temporal::api::{
             command::v1::ScheduleActivityTaskCommandAttributes, common::v1::ActivityType,
@@ -2556,7 +2865,7 @@ workers:
                     &gate(owner, queue, remote)
                 )
                 .await,
-                Err((7, _))
+                Err((code, _)) if code == if remote { 5 } else { 7 }
             ));
         }
 
@@ -2629,7 +2938,7 @@ workers:
     }
 
     #[tokio::test]
-    async fn test_worker_gate_authorizes_cross_namespace_start_history_and_cancel() {
+    async fn test_worker_gate_allows_granted_cross_namespace_start_and_history_but_not_cancel() {
         use temporalio_common::protos::temporal::api::{
             common::v1::WorkflowType,
             workflowservice::v1::{
@@ -2813,7 +3122,7 @@ workers:
             .await
             .unwrap_err();
         assert_eq!(denied.code(), Code::PermissionDenied);
-        client
+        let denied = client
             .request_cancel_workflow_execution(RequestCancelWorkflowExecutionRequest {
                 namespace: "shared".into(),
                 workflow_execution: Some(WorkflowExecution {
@@ -2823,7 +3132,8 @@ workers:
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(denied.code(), Code::PermissionDenied);
 
         coord.close_gate("upd-1", "rev").await.unwrap();
         let denied = client

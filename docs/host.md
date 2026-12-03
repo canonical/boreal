@@ -1,5 +1,47 @@
 # Downstream host and lab configuration
 
+## Delegate a worker without transferring run ownership
+
+Use `executionNamespaces` to list the other accounts a worker may serve. An
+SSH launch still requires the worker's `permissions.write`; `run worker/user`
+starts the execution in the SSH caller's namespace. The returned run belongs
+to the caller, not the worker owner. No run history is moved on upgrade.
+
+Use `childWorkflows` on the **source** worker for explicit child routes. Keys
+are `worker/user` selectors and values are lists of exported **Temporal type
+names**, not shell aliases. For example, alongside the worker packages:
+
+```nix
+{
+  boreal.users.sutton.workers = {
+    image-download = {
+      executionNamespaces = [ "pseudoc" ];
+      permissions.write = [ "pseudoc" ];
+    };
+    image-deploy.executionNamespaces = [ "pseudoc" ];
+    checkbox-run.executionNamespaces = [ "pseudoc" ];
+  };
+  boreal.users.pseudoc.workers.sanity-test.childWorkflows = {
+    "image-deploy/sutton" = [ "image-deploy" ];
+    "checkbox-run/sutton" = [ "checkbox-run" ];
+  };
+}
+```
+
+The parent uses ordinary Temporal child workflow options with the explicit
+task queues `sutton-image-deploy`, `sutton-checkbox-run`, and
+`pseudoc-bughamster-report`. The children stay in the parent's namespace.
+Calling another worker in the same owner's home namespace does not need a
+child grant; the worker's vault grants still apply. A child grant is a
+capability of the source worker, not a way to inherit the run owner's
+permissions or vault access. Review which callers can start an orchestrator.
+
+Use an SDK build that supports `BOREAL_EXECUTION_NAMESPACES` for workers and
+vaults that serve additional namespaces. Drain before removing a route or
+changing how existing workflow code chooses a task queue.
+
+## Configure a lab
+
 A downstream flake (bootstrapped with `nix flake new my-lab -t github:canonical/boreal`
 or maintained on a `downstreams/<name>` orphan branch) takes `boreal` as an
 input, defines a shared `lab.nix` for both its disposable test VM and

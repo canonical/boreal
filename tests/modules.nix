@@ -200,6 +200,7 @@ let
       workers.train = {
         stateDirectory.enable = true;
         runtimeDirectory.enable = true;
+        executionNamespaces = [ "bob" ];
       };
     };
   };
@@ -223,6 +224,7 @@ let
           placement.peripherals = [ "compute-01" ];
           artifacts = "publish";
           stateDirectory.enable = true;
+          executionNamespaces = [ "bob" ];
         };
         daily = {
           package = helloBin.hello;
@@ -620,6 +622,10 @@ assert import ./deployment-label.nix;
 assert !assertionFailed vaulted "Vault for alice";
 assert assertionFailed invalidVault "Vault for alice";
 assert vaulted.environment.etc."boreal/vaults.json".mode == "0400";
+assert
+  vaulted.systemd.services.boreal-worker-alice-vault.environment.BOREAL_EXECUTION_NAMESPACES == "bob";
+assert
+  vaulted.systemd.services.boreal-worker-alice-train.environment.BOREAL_EXECUTION_NAMESPACES == "bob";
 assert vaultService.User == "alice";
 assert
   vaultService.StateDirectory == "boreal-worker-alice-vault"
@@ -659,6 +665,7 @@ assert !peripheral.config.users.users ? admin && peripheral.config.users.users.a
 assert peripheralServices ? boreal-worker-alice-daily;
 assert !remoteWorker.serviceConfig ? NetworkNamespacePath;
 assert remoteWorker.environment.TEMPORAL_ADDRESS == "192.168.42.1:7443";
+assert remoteWorker.environment.BOREAL_EXECUTION_NAMESPACES == "bob";
 assert
   centralServices.boreal-worker-alice-train.environment.BOREAL_ARTIFACT_READ_STORE
   == "file:///var/lib/lab-cache";

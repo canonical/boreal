@@ -141,6 +141,12 @@ impl Context {
                 self.caller
             ));
         }
+        if !self.catalog.can_start(&self.caller, owner, worker) {
+            return Err(format!(
+                "'{worker}/{owner}' is not enabled in the '{}' execution namespace",
+                self.caller
+            ));
+        }
         Ok(package)
     }
 
@@ -181,7 +187,7 @@ impl Context {
         let mut worker_choices = Vec::new();
         for (owner, policy) in self.catalog.users() {
             for (wname, worker) in policy.workers() {
-                if !self.catalog.can_write(&self.caller, owner, wname) {
+                if !self.catalog.can_start(&self.caller, owner, wname) {
                     continue;
                 }
                 let desc = self

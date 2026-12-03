@@ -132,6 +132,7 @@ pub struct WorkerEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowSummary {
     pub owner: String,
+    /// Bare for a same-owner worker, qualified as `worker/user` otherwise.
     pub worker: String,
     pub workflow_type: String,
     pub workflow_id: String,
@@ -142,6 +143,7 @@ pub struct WorkflowSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowDetail {
     pub owner: String,
+    /// Bare for a same-owner worker, qualified as `worker/user` otherwise.
     pub worker: String,
     pub workflow_type: String,
     pub task_queue: String,

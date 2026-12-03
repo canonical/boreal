@@ -467,6 +467,8 @@ pub struct Worker {
     name: String,
     package: String,
     permissions: Permissions,
+    execution_namespaces: BTreeSet<String>,
+    child_workflows: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Worker {
@@ -516,6 +518,7 @@ pub struct Catalog {
     version: String,
     packages: BTreeMap<String, Package>,
     users: BTreeMap<String, UserPolicy>,
+    delegated_workers: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -690,6 +693,10 @@ impl Catalog {
         let catalog = Self {
             version: default_lab_version().to_owned(),
             packages,
+            delegated_workers: users
+                .values()
+                .flat_map(|user| user.workers.values())
+                .any(|worker| !worker.execution_namespaces.is_empty()),
             users,
         };
         catalog.validate_cross_references()?;
@@ -732,6 +739,7 @@ permissions:
 workers:
   greet:
     package: greet
+    execution_namespaces: [bob]
     permissions:
       read: true
       write: [bob]
@@ -753,6 +761,7 @@ permissions:
 workers:
   greet:
     package: greet
+    execution_namespaces: [alice]
     permissions:
       read: [alice]
       write: [alice]
@@ -803,6 +812,32 @@ workers:
                                 )));
                             }
                         }
+                    }
+                }
+                if worker
+                    .execution_namespaces
+                    .iter()
+                    .any(|ns| ns == user || !self.is_user(ns))
+                {
+                    return Err(Error::InvalidCatalog(format!(
+                        "invalid execution namespace for '{worker_name}/{user}'"
+                    )));
+                }
+                for (target, types) in &worker.child_workflows {
+                    let Some((name, owner)) = target.split_once('/') else {
+                        return Err(Error::InvalidCatalog(format!(
+                            "invalid child worker selector '{target}'"
+                        )));
+                    };
+                    let (_, package) = self.worker_and_package(owner, name)?;
+                    if types.is_empty()
+                        || types
+                            .iter()
+                            .any(|ty| package.workflow_by_type(ty).is_none())
+                    {
+                        return Err(Error::InvalidCatalog(format!(
+                            "invalid child workflow type for '{target}'"
+                        )));
                     }
                 }
             }
@@ -876,6 +911,63 @@ workers:
             return false;
         };
         w.permissions.write.allows(caller, owner)
+    }
+
+    pub fn can_start(&self, caller: &str, owner: &str, worker: &str) -> bool {
+        self.can_write(caller, owner, worker)
+            && self
+                .worker_and_package(owner, worker)
+                .is_ok_and(|(entry, _)| {
+                    caller == owner || entry.execution_namespaces.contains(caller)
+                })
+    }
+
+    pub fn worker_route(&self, task_queue: &str) -> Option<(&str, &Worker, &Package)> {
+        task_queue.match_indices('-').find_map(|(i, _)| {
+            let (owner, policy) = self.users.get_key_value(&task_queue[..i])?;
+            let worker = policy.workers.get(&task_queue[i + 1..])?;
+            Some((owner.as_str(), worker, self.packages.get(&worker.package)?))
+        })
+    }
+
+    pub fn can_poll_worker(&self, owner: &str, queue: &str, namespace: &str) -> bool {
+        self.worker_route(queue)
+            .is_some_and(|(registered_owner, worker, _)| {
+                owner == registered_owner
+                    && (owner == namespace || worker.execution_namespaces.contains(namespace))
+            })
+    }
+
+    pub fn has_delegated_workers(&self) -> bool {
+        self.delegated_workers
+    }
+
+    pub fn can_start_child(
+        &self,
+        source_queue: &str,
+        namespace: &str,
+        child_queue: &str,
+        workflow_type: &str,
+    ) -> bool {
+        let Some((source_owner, source, _)) = self.worker_route(source_queue) else {
+            return false;
+        };
+        let Some((child_owner, child, package)) = self.worker_route(child_queue) else {
+            return false;
+        };
+        if !self.can_poll_worker(child_owner, child_queue, namespace) {
+            return false;
+        }
+        if source_queue == child_queue {
+            // Same-worker children may be registered as internal workflow types.
+            return true;
+        }
+        package.workflow_by_type(workflow_type).is_some()
+            && (source_owner == child_owner && namespace == source_owner
+                || source
+                    .child_workflows
+                    .get(&format!("{}/{child_owner}", child.name))
+                    .is_some_and(|types| types.contains(workflow_type)))
     }
 
     pub fn has_any_read(&self, caller: &str, owner: &str) -> bool {
@@ -1031,7 +1123,7 @@ workers:
 
     pub fn verify_execution<'a>(
         &'a self,
-        owner: &'a str,
+        namespace: &str,
         task_queue: &str,
         workflow_type: &str,
         run_id: &str,
@@ -1041,20 +1133,12 @@ workers:
                 "workflow execution is missing a valid run ID".into(),
             ));
         }
-        let policy = self.require_user(owner)?;
-        let prefix = format!("{owner}-");
-        let worker_name = task_queue.strip_prefix(&prefix).ok_or_else(|| {
+        let (owner, worker, package) = self.worker_route(task_queue).filter(|(owner, worker, _)| {
+            *owner == namespace || worker.execution_namespaces.contains(namespace)
+        }).ok_or_else(|| {
             Error::ExecutionMismatch(format!(
-                "execution task queue '{task_queue}' does not belong to owner '{owner}'"
+                "execution task queue '{task_queue}' is not registered in namespace '{namespace}'"
             ))
-        })?;
-        let worker = policy.workers.get(worker_name).ok_or_else(|| {
-            Error::ExecutionMismatch(format!(
-                "execution task queue '{task_queue}' is not a registered worker of '{owner}'"
-            ))
-        })?;
-        let package = self.packages.get(&worker.package).ok_or_else(|| {
-            Error::InvalidCatalog(format!("missing package '{}'", worker.package))
         })?;
         let workflow = package.workflow_by_type(workflow_type).ok_or_else(|| {
             Error::ExecutionMismatch(format!(
@@ -1551,12 +1635,35 @@ fn parse_user_policy(expected_user: &str, doc: &Value) -> Result<UserPolicy, Err
                     parse_permissions(entry.get("permissions").ok_or_else(|| {
                         Error::InvalidCatalog(format!("worker '{wname}' missing permissions"))
                     })?)?;
+                let execution_namespaces = entry
+                    .get("execution_namespaces")
+                    .map(|value| parse_string_set(value, "execution_namespaces"))
+                    .transpose()?
+                    .unwrap_or_default();
+                let child_workflows = entry
+                    .get("child_workflows")
+                    .map(|value| {
+                        value
+                            .as_map()
+                            .ok_or_else(|| {
+                                Error::InvalidCatalog("child_workflows must be a mapping".into())
+                            })?
+                            .iter()
+                            .map(|(target, types)| {
+                                Ok((target.clone(), parse_string_set(types, "child_workflows")?))
+                            })
+                            .collect::<Result<BTreeMap<_, _>, Error>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 workers.insert(
                     wname.clone(),
                     Worker {
                         name: wname.clone(),
                         package,
                         permissions: worker_perms,
+                        execution_namespaces,
+                        child_workflows,
                     },
                 );
             }
@@ -1572,6 +1679,16 @@ fn parse_user_policy(expected_user: &str, doc: &Value) -> Result<UserPolicy, Err
         permissions,
         workers,
     })
+}
+
+fn parse_string_set(value: &Value, key: &str) -> Result<BTreeSet<String>, Error> {
+    let invalid = || Error::InvalidCatalog(format!("{key} must contain a list of strings"));
+    value
+        .as_seq()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned).ok_or_else(invalid))
+        .collect()
 }
 
 #[cfg(test)]

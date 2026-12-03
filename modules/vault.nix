@@ -58,6 +58,13 @@ in
         environment = {
           TEMPORAL_ADDRESS = cfg.temporalAddress;
           TEMPORAL_NAMESPACE = owner;
+          BOREAL_EXECUTION_NAMESPACES = lib.concatStringsSep " " (
+            lib.unique (
+              lib.concatMap (name: user.workers.${name}.executionNamespaces or [ ]) (
+                builtins.attrNames user.vault.grants
+              )
+            )
+          );
         };
         serviceConfig = {
           User = owner;

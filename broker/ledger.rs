@@ -34,6 +34,7 @@ struct Lease {
     task_queue: String,
     kind: RemoteTaskKind,
     granted_at: Instant,
+    activity_run: Option<TrackedKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -413,16 +414,17 @@ impl Coordinator {
             return;
         }
         let mut guard = self.inner.lock().unwrap();
-        if kind != RemoteTaskKind::Query && !workflow_id.is_empty() {
-            let inserted = guard.tracked_runs.insert(TrackedKey {
-                namespace: namespace.to_owned(),
-                workflow_id: workflow_id.to_owned(),
-                run_id: if run_id.is_empty() {
-                    None
-                } else {
-                    Some(run_id.to_owned())
-                },
-            });
+        let run = (kind != RemoteTaskKind::Query && !workflow_id.is_empty()).then(|| TrackedKey {
+            namespace: namespace.to_owned(),
+            workflow_id: workflow_id.to_owned(),
+            run_id: if run_id.is_empty() {
+                None
+            } else {
+                Some(run_id.to_owned())
+            },
+        });
+        if let Some(key) = &run {
+            let inserted = guard.tracked_runs.insert(key.clone());
             if inserted {
                 let _ = save_ledger(&guard);
             }
@@ -434,6 +436,7 @@ impl Coordinator {
                 task_queue: task_queue.to_owned(),
                 kind,
                 granted_at: Instant::now(),
+                activity_run: (kind == RemoteTaskKind::Activity).then_some(run).flatten(),
             },
         );
     }
@@ -522,10 +525,7 @@ impl Coordinator {
     /// can run against closed history and is not evidence of in-flight workflow work.
     pub fn namespace_has_inflight(&self, namespace: &str) -> bool {
         let mut guard = self.inner.lock().unwrap();
-        let now = Instant::now();
-        guard
-            .leases
-            .retain(|_, lease| now.duration_since(lease.granted_at) < LEASE_TTL);
+        prune_local_leases(&mut guard);
         guard
             .leases
             .values()
@@ -550,12 +550,22 @@ impl Coordinator {
 
     pub fn active_lease_count(&self) -> usize {
         let mut guard = self.inner.lock().unwrap();
-        let now = Instant::now();
-        guard
-            .leases
-            .retain(|_, lease| now.duration_since(lease.granted_at) < LEASE_TTL);
+        prune_local_leases(&mut guard);
         guard.leases.len()
     }
+}
+
+fn prune_local_leases(inner: &mut Inner) {
+    let now = Instant::now();
+    // An activity can run longer than the lease TTL without heartbeating.
+    // Keep its completion token while the updater still tracks that run.
+    inner.leases.retain(|_, lease| {
+        now.duration_since(lease.granted_at) < LEASE_TTL
+            || lease
+                .activity_run
+                .as_ref()
+                .is_some_and(|run| inner.tracked_runs.contains(run))
+    });
 }
 
 fn sanitize_field(s: &str) -> Result<(), Error> {

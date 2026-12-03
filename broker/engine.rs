@@ -93,6 +93,14 @@ impl<B: Backend> Engine<B> {
                         ),
                     ));
                 }
+                if !self.catalog.can_start(caller, &owner, w.name()) {
+                    return Err((
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "'{worker}/{owner}' is not enabled in the '{caller}' execution namespace"
+                        ),
+                    ));
+                }
                 let workflow = pkg.select(workflow.as_deref()).map_err(map_catalog_err)?;
                 let encoded = match input {
                     RunInput::Positional(args) => workflow.validate_and_encode(&args),
@@ -102,11 +110,11 @@ impl<B: Backend> Engine<B> {
                 let task_queue = format!("{owner}-{}", w.name());
                 let seq = self
                     .coordinator
-                    .begin_start(&owner, &id)
+                    .begin_start(caller, &id)
                     .map_err(map_ledger_err)?;
                 let start_res = self
                     .backend
-                    .start_workflow(&owner, &task_queue, workflow.workflow_type(), &id, &encoded)
+                    .start_workflow(caller, &task_queue, workflow.workflow_type(), &id, &encoded)
                     .await;
                 match start_res {
                     Ok(run_id) => {
@@ -114,8 +122,8 @@ impl<B: Backend> Engine<B> {
                             .finish_start(seq, Some(run_id.clone()))
                             .map_err(map_ledger_err)?;
                         Ok(Response::Started {
-                            owner,
-                            worker: w.name().to_owned(),
+                            owner: caller.to_owned(),
+                            worker: execution_worker(caller, &owner, w.name()),
                             workflow_type: workflow.workflow_type().to_owned(),
                             workflow_id: id,
                             run_id,
@@ -152,15 +160,12 @@ impl<B: Backend> Engine<B> {
                     ) else {
                         continue;
                     };
-                    if !self
-                        .catalog
-                        .can_read(caller, &owner, verified.worker.name())
-                    {
+                    if !self.can_access_run(caller, &owner, &verified, false) {
                         continue;
                     }
                     visible.push(WorkflowSummary {
                         owner: owner.clone(),
-                        worker: verified.worker.name().to_owned(),
+                        worker: execution_worker(&owner, verified.owner, verified.worker.name()),
                         workflow_type: verified.workflow.workflow_type().to_owned(),
                         workflow_id: exec.workflow_id,
                         run_id: exec.run_id,
@@ -298,23 +303,14 @@ impl<B: Backend> Engine<B> {
             }
             Request::Summary => {
                 let draining = !matches!(self.coordinator.gate_snapshot(), Gate::Open);
-                let has_own_workers = self
-                    .catalog
-                    .users()
-                    .get(caller)
-                    .is_some_and(|policy| !policy.workers().is_empty());
-                let workflows = if !has_own_workers {
-                    Some(WorkflowCounts::default())
-                } else {
-                    match tokio::time::timeout(
-                        Duration::from_millis(200),
-                        self.backend.count_open_workflows(caller),
-                    )
-                    .await
-                    {
-                        Ok(Ok(counts)) => Some(counts),
-                        Ok(Err(_)) | Err(_) => None,
-                    }
+                let workflows = match tokio::time::timeout(
+                    Duration::from_millis(200),
+                    self.backend.count_open_workflows(caller),
+                )
+                .await
+                {
+                    Ok(Ok(counts)) => Some(counts),
+                    Ok(Err(_)) | Err(_) => None,
                 };
                 Ok(Response::Summary(PromptSummary {
                     workflows,
@@ -395,11 +391,28 @@ impl<B: Backend> Engine<B> {
         if ns != owner {
             return false;
         }
-        let prefix = format!("{owner}-");
-        let Some(worker) = task_queue.strip_prefix(&prefix) else {
+        let Some((worker_owner, worker, _)) = self.catalog.worker_route(task_queue) else {
             return false;
         };
-        self.catalog.can_read(caller, owner, worker)
+        self.catalog.can_poll_worker(worker_owner, task_queue, ns)
+            && (caller == owner
+                || (owner == worker_owner && self.catalog.can_read(caller, owner, worker.name())))
+    }
+
+    fn can_access_run(
+        &self,
+        caller: &str,
+        owner: &str,
+        worker: &catalog::VerifiedWorker<'_>,
+        write: bool,
+    ) -> bool {
+        caller == owner
+            || (owner == worker.owner
+                && if write {
+                    self.catalog.can_write(caller, owner, worker.worker.name())
+                } else {
+                    self.catalog.can_read(caller, owner, worker.worker.name())
+                })
     }
 
     async fn authorize_and_describe_read(
@@ -424,7 +437,7 @@ impl<B: Backend> Engine<B> {
             .catalog
             .verify_execution(owner, &exec.task_queue, &exec.workflow_type, &exec.run_id)
             .map_err(|e| (ErrorCode::PermissionDenied, e.detail()))?;
-        if !self.catalog.can_read(caller, owner, verified.worker.name()) {
+        if !self.can_access_run(caller, owner, &verified, false) {
             return Err((
                 ErrorCode::PermissionDenied,
                 format!(
@@ -435,7 +448,7 @@ impl<B: Backend> Engine<B> {
         }
         Ok(to_detail(
             owner,
-            verified.worker.name(),
+            &execution_worker(owner, verified.owner, verified.worker.name()),
             verified.workflow.workflow_type(),
             exec,
         ))
@@ -472,10 +485,7 @@ impl<B: Backend> Engine<B> {
             .catalog
             .verify_execution(owner, &exec.task_queue, &exec.workflow_type, &exec.run_id)
             .map_err(|e| (ErrorCode::PermissionDenied, e.detail()))?;
-        if !self
-            .catalog
-            .can_write(caller, owner, verified.worker.name())
-        {
+        if !self.can_access_run(caller, owner, &verified, true) {
             return Err((
                 ErrorCode::PermissionDenied,
                 format!(
@@ -486,7 +496,7 @@ impl<B: Backend> Engine<B> {
         }
         Ok(to_detail(
             owner,
-            verified.worker.name(),
+            &execution_worker(owner, verified.owner, verified.worker.name()),
             verified.workflow.workflow_type(),
             exec,
         ))
@@ -764,6 +774,14 @@ fn remote_pickup_busy(state: ledger::RemoteDrain) -> UpdaterResponse {
             "remote pickup fenced: {} request(s) and {} remote lease(s) remaining; drain will recheck",
             state.pickups, state.leases,
         ),
+    }
+}
+
+fn execution_worker(namespace: &str, worker_owner: &str, worker: &str) -> String {
+    if namespace == worker_owner {
+        worker.to_owned()
+    } else {
+        format!("{worker}/{worker_owner}")
     }
 }
 
@@ -1205,6 +1223,7 @@ permissions:
 workers:
   greet:
     package: lab-worker
+    execution_namespaces: [bob]
     permissions:
       read: true
       write: [bob]
@@ -1261,7 +1280,28 @@ workers:
                 },
             )
             .await;
-        assert!(matches!(started, Response::Started { .. }));
+        assert!(
+            matches!(started, Response::Started { owner, worker, .. } if owner == "bob" && worker == "greet/alice")
+        );
+        assert!(
+            matches!(engine.handle_user_request("bob", Request::Status { owner: "bob".into(), id: "g1".into() }).await,
+            Response::Status(detail) if detail.worker == "greet/alice")
+        );
+        assert!(matches!(
+            engine
+                .handle_user_request(
+                    "alice",
+                    Request::Status {
+                        owner: "bob".into(),
+                        id: "g1".into()
+                    }
+                )
+                .await,
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
 
         let denied = engine
             .handle_user_request(
@@ -1330,15 +1370,15 @@ workers:
             .lock()
             .unwrap()
             .runs
-            .get_mut(&("alice".into(), "g1".into()))
+            .get_mut(&("bob".into(), "g1".into()))
             .unwrap()
             .workflow_type = "UnregisteredWorkflow".into();
         assert!(matches!(
             engine
                 .handle_user_request(
-                    "alice",
+                    "bob",
                     Request::Status {
-                        owner: "alice".into(),
+                        owner: "bob".into(),
                         id: "g1".into()
                     }
                 )

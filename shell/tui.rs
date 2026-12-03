@@ -442,9 +442,8 @@ pub fn render_frame(state: &mut State, cols: u16, rows: u16, mock: bool) -> Vec<
     hdr0.push((
         Color::Cyan.bold(),
         format!(
-            "  {}/{}",
-            sanitize_inline(&v.worker),
-            sanitize_inline(&v.owner)
+            "  {}",
+            sanitize_inline(&crate::client::worker_selector(&v.worker, &v.owner))
         ),
     ));
     hdr0.push((

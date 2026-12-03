@@ -77,10 +77,19 @@ let
       read = normalizeGrant userCfg.permissions.read;
       write = normalizeGrant userCfg.permissions.write;
     };
-    workers = lib.mapAttrs (_: workerCfg: {
-      package = workerCfg.package.outputName;
-      permissions = resolveWorkerPermissions userCfg workerCfg;
-    }) userCfg.workers;
+    workers = lib.mapAttrs (
+      _: workerCfg:
+      {
+        package = workerCfg.package.outputName;
+        permissions = resolveWorkerPermissions userCfg workerCfg;
+      }
+      // lib.optionalAttrs (workerCfg.executionNamespaces != [ ]) {
+        execution_namespaces = lib.unique workerCfg.executionNamespaces;
+      }
+      // lib.optionalAttrs (workerCfg.childWorkflows != { }) {
+        child_workflows = workerCfg.childWorkflows;
+      }
+    ) userCfg.workers;
   };
 
   mkShellRc = import ./shell-rc.nix { inherit lib pkgs; };
@@ -154,7 +163,9 @@ let
     }";
   workerAccount =
     entry: kind:
-    if cfg.users.${entry.user}.vault == null then
+    if
+      cfg.users.${entry.user}.vault == null && (kind != "worker" || entry.cfg.executionNamespaces == [ ])
+    then
       { User = entry.user; }
     else
       {
@@ -170,7 +181,10 @@ let
       ++ grantUsers userCfg.permissions.write
       ++ lib.concatLists (
         lib.mapAttrsToList (
-          _: workerCfg: grantUsers workerCfg.permissions.read ++ grantUsers workerCfg.permissions.write
+          _: workerCfg:
+          grantUsers workerCfg.permissions.read
+          ++ grantUsers workerCfg.permissions.write
+          ++ workerCfg.executionNamespaces
         ) userCfg.workers
       )
     ) cfg.users
@@ -355,6 +369,18 @@ in
                     stateDirectory.enable = mkEnableOption "a private, persistent state directory for each replica of this worker";
                     runtimeDirectory.enable = mkEnableOption "a private, temporary runtime directory for each replica of this worker";
 
+                    executionNamespaces = mkOption {
+                      type = types.listOf types.str;
+                      default = [ ];
+                      description = "Other Boreal users whose run namespace this worker may serve. Starting a run also requires write permission.";
+                    };
+
+                    childWorkflows = mkOption {
+                      type = types.attrsOf (types.nonEmptyListOf types.str);
+                      default = { };
+                      description = "Explicit child routes from this worker: worker/user selectors mapped to exported Temporal workflow types.";
+                    };
+
                     schedule = {
                       enable = mkOption {
                         type = types.bool;
@@ -432,6 +458,21 @@ in
         {
           assertion = lib.all (entry: validName entry.worker) workerEntries;
           message = "Every Boreal worker name must match ^[a-z][a-z0-9_-]*$.";
+        }
+        {
+          assertion = lib.all (
+            entry: !(builtins.elem entry.user entry.cfg.executionNamespaces)
+          ) workerEntries;
+          message = "Worker executionNamespaces must not include the worker owner (always enabled).";
+        }
+        {
+          assertion = lib.all (
+            entry:
+            lib.all (selector: lib.any (target: selector == "${target.worker}/${target.user}") workerEntries) (
+              builtins.attrNames entry.cfg.childWorkflows
+            )
+          ) workerEntries;
+          message = "Worker childWorkflows must reference registered worker/user selectors.";
         }
         {
           assertion = builtins.length unitKeys == builtins.length (lib.unique unitKeys);
@@ -537,101 +578,107 @@ in
         }
       ) cfg.users;
 
-      systemd.services =
-        (lib.mapAttrs' (
-          user: userCfg:
-          lib.nameValuePair "boreal-user-rc-${user}" (
-            mkShellRc user config.users.users.${user}.home userCfg.editMode
-          )
-        ) cfg.users)
-        // builtins.listToAttrs (
-          map (entry: {
-            name = "boreal-worker-${entry.unitKey}";
-            value = {
-              description = "Boreal worker ${entry.unitKey}";
-              wantedBy = [ "multi-user.target" ];
-              after = [
-                "boreal-netns-worker-${entry.unitKey}.service"
-                "boreal-temporal-namespaces.service"
-                "boreal-broker.service"
-              ];
-              requires = [ "boreal-netns-worker-${entry.unitKey}.service" ];
-              wants = [
-                "boreal-temporal-namespaces.service"
-                "boreal-broker.service"
-              ];
-              environment = {
-                TEMPORAL_ADDRESS = cfg.temporalAddress;
-                TEMPORAL_NAMESPACE = entry.user;
-              };
-              serviceConfig = {
-                NetworkNamespacePath = "/run/netns/boreal-worker-${entry.unitKey}";
-                ExecStart = "${binOf entry.cfg.package} ${entry.worker}";
-                Restart = "on-failure";
-                RestartSec = lib.mkDefault 2;
-                TimeoutStopSec = "infinity";
-                NoNewPrivileges = true;
-                PrivateTmp = true;
-                ProtectSystem = "strict";
-                ProtectProc = "invisible";
-              }
-              // workerAccount entry "worker"
-              // workerDirs.serviceConfig entry.unitKey {
-                state = entry.cfg.stateDirectory.enable;
-                runtime = entry.cfg.runtimeDirectory.enable;
-              };
-            };
-          }) (lib.filter (entry: entry.cfg.placement.central) workerEntries)
+      systemd.services = {
+        boreal-broker.restartTriggers = [
+          config.environment.etc."boreal/schemas.yaml".source
+        ]
+        ++ map (user: config.environment.etc."boreal/users/${user}/perms.yaml".source) userNames;
+      }
+      // (lib.mapAttrs' (
+        user: userCfg:
+        lib.nameValuePair "boreal-user-rc-${user}" (
+          mkShellRc user config.users.users.${user}.home userCfg.editMode
         )
-        // builtins.listToAttrs (
-          lib.concatMap (
-            entry:
-            let
-              pkg = entry.cfg.schedule.package;
-            in
-            if !entry.cfg.schedule.enable || pkg == null then
-              [ ]
-            else
-              [
-                {
-                  name = "boreal-schedule-${entry.unitKey}";
-                  value = {
-                    description = "Register Temporal schedules for ${entry.unitKey}";
-                    wantedBy = [ "multi-user.target" ];
-                    after = [
-                      "boreal-netns-worker-${entry.unitKey}.service"
-                      "boreal-temporal-namespaces.service"
-                      "boreal-broker.service"
-                    ];
-                    requires = [ "boreal-netns-worker-${entry.unitKey}.service" ];
-                    wants = [
-                      "boreal-temporal-namespaces.service"
-                      "boreal-broker.service"
-                    ];
-                    restartTriggers = [ pkg ];
-                    environment = {
-                      TEMPORAL_ADDRESS = cfg.temporalAddress;
-                      TEMPORAL_NAMESPACE = entry.user;
-                    };
-                    serviceConfig = {
-                      Type = "oneshot";
-                      RemainAfterExit = true;
-                      NetworkNamespacePath = "/run/netns/boreal-worker-${entry.unitKey}";
-                      ExecStart = "${binOf pkg} ${entry.worker}";
-                      Restart = "on-failure";
-                      RestartSec = lib.mkDefault 2;
-                      TimeoutStartSec = 60;
-                      NoNewPrivileges = true;
-                      PrivateTmp = true;
-                      ProtectSystem = "strict";
-                      ProtectProc = "invisible";
-                    }
-                    // workerAccount entry "schedule";
+      ) cfg.users)
+      // builtins.listToAttrs (
+        map (entry: {
+          name = "boreal-worker-${entry.unitKey}";
+          value = {
+            description = "Boreal worker ${entry.unitKey}";
+            wantedBy = [ "multi-user.target" ];
+            after = [
+              "boreal-netns-worker-${entry.unitKey}.service"
+              "boreal-temporal-namespaces.service"
+              "boreal-broker.service"
+            ];
+            requires = [ "boreal-netns-worker-${entry.unitKey}.service" ];
+            wants = [
+              "boreal-temporal-namespaces.service"
+              "boreal-broker.service"
+            ];
+            environment = {
+              TEMPORAL_ADDRESS = cfg.temporalAddress;
+              TEMPORAL_NAMESPACE = entry.user;
+              BOREAL_EXECUTION_NAMESPACES = lib.concatStringsSep " " (lib.unique entry.cfg.executionNamespaces);
+            };
+            serviceConfig = {
+              NetworkNamespacePath = "/run/netns/boreal-worker-${entry.unitKey}";
+              ExecStart = "${binOf entry.cfg.package} ${entry.worker}";
+              Restart = "on-failure";
+              RestartSec = lib.mkDefault 2;
+              TimeoutStopSec = "infinity";
+              NoNewPrivileges = true;
+              PrivateTmp = true;
+              ProtectSystem = "strict";
+              ProtectProc = "invisible";
+            }
+            // workerAccount entry "worker"
+            // workerDirs.serviceConfig entry.unitKey {
+              state = entry.cfg.stateDirectory.enable;
+              runtime = entry.cfg.runtimeDirectory.enable;
+            };
+          };
+        }) (lib.filter (entry: entry.cfg.placement.central) workerEntries)
+      )
+      // builtins.listToAttrs (
+        lib.concatMap (
+          entry:
+          let
+            pkg = entry.cfg.schedule.package;
+          in
+          if !entry.cfg.schedule.enable || pkg == null then
+            [ ]
+          else
+            [
+              {
+                name = "boreal-schedule-${entry.unitKey}";
+                value = {
+                  description = "Register Temporal schedules for ${entry.unitKey}";
+                  wantedBy = [ "multi-user.target" ];
+                  after = [
+                    "boreal-netns-worker-${entry.unitKey}.service"
+                    "boreal-temporal-namespaces.service"
+                    "boreal-broker.service"
+                  ];
+                  requires = [ "boreal-netns-worker-${entry.unitKey}.service" ];
+                  wants = [
+                    "boreal-temporal-namespaces.service"
+                    "boreal-broker.service"
+                  ];
+                  restartTriggers = [ pkg ];
+                  environment = {
+                    TEMPORAL_ADDRESS = cfg.temporalAddress;
+                    TEMPORAL_NAMESPACE = entry.user;
                   };
-                }
-              ]
-          ) workerEntries
-        );
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                    NetworkNamespacePath = "/run/netns/boreal-worker-${entry.unitKey}";
+                    ExecStart = "${binOf pkg} ${entry.worker}";
+                    Restart = "on-failure";
+                    RestartSec = lib.mkDefault 2;
+                    TimeoutStartSec = 60;
+                    NoNewPrivileges = true;
+                    PrivateTmp = true;
+                    ProtectSystem = "strict";
+                    ProtectProc = "invisible";
+                  }
+                  // workerAccount entry "schedule";
+                };
+              }
+            ]
+        ) workerEntries
+      );
     })
   ];
 }

@@ -150,13 +150,18 @@ fn mock_dispatch(
                     };
                 }
             };
+            let worker = if caller == owner {
+                worker.clone()
+            } else {
+                format!("{worker}/{owner}")
+            };
             running.lock().unwrap().insert(
-                (owner.clone(), id.clone()),
+                (caller.to_owned(), id.clone()),
                 (worker.clone(), wf_type.clone()),
             );
             Response::Started {
-                owner: owner.clone(),
-                worker: worker.clone(),
+                owner: caller.to_owned(),
+                worker,
                 workflow_type: wf_type,
                 workflow_id: id.clone(),
                 run_id: format!("mock-{id}"),
@@ -327,8 +332,14 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
             workflow_id,
             run_id,
         } => {
+            let selector = worker_selector(worker, owner);
+            let namespace = if worker.contains('/') {
+                format!(" in {owner}")
+            } else {
+                String::new()
+            };
             println!(
-                "{prefix}started {workflow_type} '{workflow_id}' on {worker}/{owner} (run ID: {run_id})"
+                "{prefix}started {workflow_type} '{workflow_id}' on {selector}{namespace} (run ID: {run_id})"
             );
             true
         }
@@ -338,14 +349,14 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
         }
         Response::Status(d) => {
             println!(
-                "{prefix}workflow ID: {}\nrun ID:      {}\nowner:       {owner}\nworker:      {worker}/{owner} ({})\nstatus:      {}\nstarted:     {}\nclosed:      {}",
+                "{prefix}workflow ID: {}\nrun ID:      {}\nowner:       {owner}\nworker:      {worker} ({})\nstatus:      {}\nstarted:     {}\nclosed:      {}",
                 d.workflow_id,
                 d.run_id,
                 d.workflow_type,
                 d.status,
                 d.start_time,
                 d.close_time,
-                worker = d.worker,
+                worker = worker_selector(&d.worker, &d.owner),
                 owner = d.owner,
             );
             true
@@ -384,8 +395,9 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
             workflow_id,
             run_id,
         } => {
+            let selector = worker_selector(worker, owner);
             println!(
-                "{prefix}cancellation requested for {workflow_type} '{workflow_id}' on {worker}/{owner} (run ID: {run_id})"
+                "{prefix}cancellation requested for {workflow_type} '{workflow_id}' on {selector} (run ID: {run_id})"
             );
             true
         }
@@ -430,9 +442,21 @@ fn print_workflows(items: &[WorkflowSummary], prefix: &str) {
     }
     for w in items {
         println!(
-            "{prefix}{}  status={}  worker={}/{} ({})  run={}",
-            w.workflow_id, w.status, w.worker, w.owner, w.workflow_type, w.run_id
+            "{prefix}{}  status={}  worker={} ({})  run={}",
+            w.workflow_id,
+            w.status,
+            worker_selector(&w.worker, &w.owner),
+            w.workflow_type,
+            w.run_id
         );
+    }
+}
+
+pub fn worker_selector<'a>(worker: &'a str, owner: &str) -> std::borrow::Cow<'a, str> {
+    if worker.contains('/') {
+        worker.into()
+    } else {
+        format!("{worker}/{owner}").into()
     }
 }
 

@@ -199,6 +199,9 @@ in
             environment = {
               TEMPORAL_ADDRESS = client.address;
               TEMPORAL_NAMESPACE = entry.owner;
+              BOREAL_EXECUTION_NAMESPACES = lib.concatStringsSep " " (
+                lib.unique entry.settings.executionNamespaces
+              );
               TEMPORAL_TLS = "true";
               TEMPORAL_TLS_SERVER_CA_CERT_PATH = "%d/server-ca.pem";
               TEMPORAL_TLS_CLIENT_CERT_PATH = "%d/client.pem";
