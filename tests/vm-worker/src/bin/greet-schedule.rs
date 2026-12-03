@@ -16,7 +16,11 @@ async fn main() -> worker::Result<()> {
     let queue = worker::task_queue(&worker)?;
     let client = client::connect().await?;
     // The test schedule is fixed; the updater owns pause/resume during activation.
-    match client.get_schedule_handle(SCHEDULE_ID).describe().await {
+    match client
+        .get_schedule_handle(SCHEDULE_ID)
+        .describe(Default::default())
+        .await
+    {
         Ok(_) => return Ok(()),
         Err(ScheduleError::Rpc(status)) if status.code() as i32 == 5 => {}
         Err(err) => return Err(err.into()),
