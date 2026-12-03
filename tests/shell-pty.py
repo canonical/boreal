@@ -162,27 +162,35 @@ def main():
             single_tab = wait_for(b"\x1b[32mworkers\x1b[0m ", b"\x1b[6 q")
             assert b"List available workers" not in single_tab
             os.write(master, b"\r")
-            wait_for(b"[mock] alice/greet (DemoWorkflow)", ok_arrow)
+            wait_for(b"[mock] greet/alice (DemoWorkflow)", b"[mock] greet/bob (DemoWorkflow)", ok_arrow)
 
             # The previous command is available through Up and as a light-black right-arrow hint.
             os.write(master, b"\x1b[A\r")
-            wait_for(b"[mock] alice/greet (DemoWorkflow)", ok_arrow)
+            wait_for(b"[mock] greet/alice (DemoWorkflow)", ok_arrow)
             os.write(master, b"wo")
             wait_for(b"\x1b[90mrkers")
             os.write(master, b"\x1b[C\r")
-            wait_for(b"[mock] alice/greet (DemoWorkflow)", ok_arrow)
+            wait_for(b"[mock] greet/alice (DemoWorkflow)", ok_arrow)
 
             # Even shell metacharacters passed as an argument have no side effects;
             # starting a workflow updates the prompt status bracket to '[ 2]'.
             payload = json.dumps({"name": f"$(touch {marker})", "wait_seconds": 5})
-            line = f"run greet --id test --input-json '{payload}'\r".encode()
+            line = f"run greet/alice --id test --input-json '{payload}'\r".encode()
             os.write(master, line)
             wait_for(
-                b"[mock] started DemoWorkflow 'test'",
+                b"[mock] started DemoWorkflow 'test' on greet/alice",
                 "\x1b[90m[\x1b[0m\x1b[92m 2\x1b[0m\x1b[90m]\x1b[0m".encode(),
                 ok_arrow,
             )
             assert not marker.exists(), "a shell metacharacter was executed"
+
+            for command, output in [
+                (b"list", b"test  status=running  worker=greet/alice (DemoWorkflow)"),
+                (b"status test", b"worker:      greet/alice (DemoWorkflow)"),
+                (b"permissions bob", b"greet/bob (package greet): read=allowed, write=allowed"),
+            ]:
+                os.write(master, command + b"\r")
+                wait_for(output, ok_arrow)
 
             # 'v' + Tab immediately completes 'view '; running 'view test' enters the
             # alternate-screen live TUI and 'q' cleanly restores the prompt.
@@ -209,7 +217,7 @@ def main():
             os.write(master, b"cancel run-1/bob\r")
             wait_for(b"Cancel DemoWorkflow 'run-1'", b"[y/N]: ")
             os.write(master, b"y\r")
-            wait_for(b"[mock] cancellation requested for DemoWorkflow 'run-1'", ok_arrow)
+            wait_for(b"[mock] cancellation requested for DemoWorkflow 'run-1' on greet/bob", ok_arrow)
 
             # Cancelling both of alice's workflows drops the count to 0 and omits '[...]'.
             os.write(master, b"cancel sample-1\r")
@@ -404,7 +412,7 @@ def main():
             os.write(fd, b"\x1b")
             expect(norm_arrow, b"\x1b[2 q")
             os.write(fd, b"\r")
-            expect(b"[mock] alice/greet (DemoWorkflow)", ok_arrow)
+            expect(b"[mock] greet/alice (DemoWorkflow)", ok_arrow)
 
         run_rc_pty_session("edit_mode: vi\n", verify_vi)
 
@@ -426,7 +434,7 @@ def main():
             os.write(fd, b"\x1b")
             expect(norm_arrow, b"\x1b[2 q")
             os.write(fd, b"\r")
-            expect(b"[mock] alice/greet (DemoWorkflow)", ok_arrow)
+            expect(b"[mock] greet/alice (DemoWorkflow)", ok_arrow)
 
         run_rc_pty_session("edit_mode: helix\n", verify_helix)
 
@@ -588,7 +596,7 @@ def main():
                     assert error in result.stderr and b"private-value" not in result.stderr, result
 
                 run_command = f"run greet --id suite/follow --input-json '{payload.decode()}'"
-                started = b"started DemoWorkflow 'suite/follow' on alice/greet (run ID: fixture-run)\n"
+                started = b"started DemoWorkflow 'suite/follow' on greet/alice (run ID: fixture-run)\n"
                 plain = subprocess.run(
                     [*sys.argv[1:], "-c", run_command], capture_output=True, env=env, check=True, timeout=5,
                 )

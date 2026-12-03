@@ -328,7 +328,7 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
             run_id,
         } => {
             println!(
-                "{prefix}started {workflow_type} '{workflow_id}' on {owner}/{worker} (run ID: {run_id})"
+                "{prefix}started {workflow_type} '{workflow_id}' on {worker}/{owner} (run ID: {run_id})"
             );
             true
         }
@@ -338,15 +338,15 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
         }
         Response::Status(d) => {
             println!(
-                "{prefix}workflow ID: {}\nrun ID:      {}\nowner:       {}\nworker:      {} ({})\nstatus:      {}\nstarted:     {}\nclosed:      {}",
+                "{prefix}workflow ID: {}\nrun ID:      {}\nowner:       {owner}\nworker:      {worker}/{owner} ({})\nstatus:      {}\nstarted:     {}\nclosed:      {}",
                 d.workflow_id,
                 d.run_id,
-                d.owner,
-                d.worker,
                 d.workflow_type,
                 d.status,
                 d.start_time,
-                d.close_time
+                d.close_time,
+                worker = d.worker,
+                owner = d.owner,
             );
             true
         }
@@ -385,7 +385,7 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
             run_id,
         } => {
             println!(
-                "{prefix}cancellation requested for {workflow_type} '{workflow_id}' on {owner}/{worker} (run ID: {run_id})"
+                "{prefix}cancellation requested for {workflow_type} '{workflow_id}' on {worker}/{owner} (run ID: {run_id})"
             );
             true
         }
@@ -415,7 +415,7 @@ fn print_workers(items: &[WorkerEntry], prefix: &str) {
         };
         println!(
             "{prefix}{}/{} ({}) [{}] {}",
-            item.owner, item.worker, item.workflow_type, access, item.signature
+            item.worker, item.owner, item.workflow_type, access, item.signature
         );
         if !item.description.is_empty() {
             println!("  {}", item.description);
@@ -431,7 +431,7 @@ fn print_workflows(items: &[WorkflowSummary], prefix: &str) {
     for w in items {
         println!(
             "{prefix}{}  status={}  worker={}/{} ({})  run={}",
-            w.workflow_id, w.status, w.owner, w.worker, w.workflow_type, w.run_id
+            w.workflow_id, w.status, w.worker, w.owner, w.workflow_type, w.run_id
         );
     }
 }
@@ -449,8 +449,8 @@ fn print_permissions(report: &PermissionReport, prefix: &str) {
     }
     for line in &report.workers {
         println!(
-            "  {} (package {}): read={}, write={}",
-            line.worker, line.package, line.read, line.write
+            "  {}/{} (package {}): read={}, write={}",
+            line.worker, report.user, line.package, line.read, line.write
         );
     }
 }

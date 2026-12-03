@@ -79,7 +79,7 @@ impl<B: Backend> Engine<B> {
                     return Err((
                         ErrorCode::PermissionDenied,
                         format!(
-                            "permission denied: '{caller}' lacks write access to '{owner}/{worker}'"
+                            "permission denied: '{caller}' lacks write access to '{worker}/{owner}'"
                         ),
                     ));
                 }
@@ -422,7 +422,7 @@ impl<B: Backend> Engine<B> {
             return Err((
                 ErrorCode::PermissionDenied,
                 format!(
-                    "permission denied: '{caller}' lacks read access to '{owner}/{}'",
+                    "permission denied: '{caller}' lacks read access to '{}/{owner}'",
                     verified.worker.name()
                 ),
             ));
@@ -473,7 +473,7 @@ impl<B: Backend> Engine<B> {
             return Err((
                 ErrorCode::PermissionDenied,
                 format!(
-                    "permission denied: '{caller}' lacks write access to '{owner}/{}'",
+                    "permission denied: '{caller}' lacks write access to '{}/{owner}'",
                     verified.worker.name()
                 ),
             ));
@@ -1238,7 +1238,7 @@ workers:
         });
         let engine = Engine::new(demo_catalog(), coord, Arc::clone(&backend));
 
-        // Bob is delegated write on alice/greet, but NOT alice/count.
+        // Bob is delegated write on greet/alice, but NOT count/alice.
         let started = engine
             .handle_user_request(
                 "bob",
@@ -1269,11 +1269,11 @@ workers:
             denied,
             Response::Error {
                 code: ErrorCode::PermissionDenied,
-                ..
-            }
+                message,
+            } if message.contains("'count/alice'")
         ));
 
-        // Alice starts alice/count; Bob can read status, but CANNOT cancel it.
+        // Alice starts count/alice; Bob can read status, but CANNOT cancel it.
         engine
             .handle_user_request(
                 "alice",
@@ -1310,8 +1310,8 @@ workers:
                 .await,
             Response::Error {
                 code: ErrorCode::PermissionDenied,
-                ..
-            }
+                message,
+            } if message.contains("'count/alice'")
         ));
 
         // Spoofed/mismatched workflowType in Temporal must fail closed!
@@ -1350,7 +1350,7 @@ workers:
             state: Mutex::new(MockState::default()),
         });
         let engine = Engine::new(demo_catalog(), coord, Arc::clone(&backend));
-        // Bob can start and inspect alice/greet, but only Alice can send it messages.
+        // Bob can start and inspect greet/alice, but only Alice can send it messages.
         let started = engine
             .handle_user_request(
                 "bob",
@@ -1770,7 +1770,7 @@ workers:
             },
         );
 
-        // Bob can read both alice/greet and alice/count -> sees child detail unredacted.
+        // Bob can read both greet/alice and count/alice -> sees child detail unredacted.
         let Response::View(bob_view) = engine
             .handle_user_request(
                 "bob",
@@ -1786,7 +1786,7 @@ workers:
         assert_eq!(bob_view.steps[0].detail, "private child failure");
         assert_eq!(bob_view.events[0].summary, "private child failure");
 
-        // Carol can read alice/greet, but NOT alice/count -> child payload is redacted!
+        // Carol can read greet/alice, but NOT count/alice -> child payload is redacted!
         let Response::View(carol_view) = engine
             .handle_user_request(
                 "carol",

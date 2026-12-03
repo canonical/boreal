@@ -400,7 +400,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
 
         # The central vault verifies the fixture token without returning it.
         alice.send(run_line("greet", "sec-wf-1", "vault-check", 1))
-        alice.wait_for(b"started DemoWorkflow 'sec-wf-1' on alice/greet")
+        alice.wait_for(b"started DemoWorkflow 'sec-wf-1' on greet/alice")
         for _ in range(30):
             time.sleep(0.4)
             alice.send(b"result sec-wf-1\r")
@@ -422,7 +422,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
 
         # CountWorkflow with UTF-8 multi-byte scalar
         alice.send(run_line("count", "count-1", "Élan", 1))
-        alice.wait_for(b"started CountWorkflow 'count-1' on alice/count")
+        alice.wait_for(b"started CountWorkflow 'count-1' on count/alice")
         for _ in range(30):
             time.sleep(0.4)
             alice.send(b"result count-1\r")
@@ -434,7 +434,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
 
         # Workflow recovery across worker restart via restricted admin SSH command
         alice.send(run_line("greet", "rec-wf-1", "Ada", 5))
-        alice.wait_for(b"started DemoWorkflow 'rec-wf-1' on alice/greet")
+        alice.wait_for(b"started DemoWorkflow 'rec-wf-1' on greet/alice")
         time.sleep(1.0)
         subprocess.run(
             ssh_cmd("admin", "service restart boreal-worker-alice-greet"),
@@ -452,7 +452,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
 
         alice.send(run_line("count", "slow-count-1", "Hold", 120))
         alice.wait_for(
-            b"started CountWorkflow 'slow-count-1' on alice/count",
+            b"started CountWorkflow 'slow-count-1' on count/alice",
             "[ 1]".encode(),
         )
     finally:
@@ -462,11 +462,13 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
     bob = SshPtySession("bob")
     try:
         bob.wait_for(b"Boreal lab shell (bob)", "bob on 󰇅 ".encode())
+        bob.send(b"workers\r")
+        bob.wait_for(b"greet/alice (DemoWorkflow) [read,write]")
         bob.send(b"permissions alice\r")
-        bob.wait_for(b"greet (package greet): read=allowed, write=allowed")
+        bob.wait_for(b"greet/alice (package greet): read=allowed, write=allowed")
 
         bob.send(run_line("greet", "bob-del-1", "FromBob", 120, owner="alice"))
-        bob.wait_for(b"started DemoWorkflow 'bob-del-1' on alice/greet")
+        bob.wait_for(b"started DemoWorkflow 'bob-del-1' on greet/alice")
 
         bob.send(run_line("count", "bob-denied-1", "No", 5, owner="alice"))
         bob.wait_for(b"error:")
@@ -491,7 +493,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
     finally:
         bob.close()
 
-    # Interactive SSH PTY as carol: list filtering & denied read on alice/count and bob
+    # Interactive SSH PTY as carol: list filtering & denied read on count/alice and bob
     carol = SshPtySession("carol")
     try:
         carol.wait_for(b"Boreal lab shell (carol)", "carol on 󰇅 ".encode())
@@ -504,7 +506,7 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
                 break
             time.sleep(0.5)
         else:
-            raise AssertionError("carol did not see public alice/greet workflow in list")
+            raise AssertionError("carol did not see public greet/alice workflow in list")
 
         carol.send(b"status count-1/alice\r")
         carol.wait_for(b"error: permission denied")
@@ -562,7 +564,7 @@ def test_workflow_messages() -> None:
     started = ssh(
         "bob", "run", "messages/alice", "--id", workflow_id, "--input-json", json.dumps(initial)
     )
-    assert f"started MessageWorkflow '{workflow_id}' on alice/messages" in started, started
+    assert f"started MessageWorkflow '{workflow_id}' on messages/alice" in started, started
     status = ssh("carol", "status", target)
     assert "status:      running" in status, status
 

@@ -443,8 +443,8 @@ pub fn render_frame(state: &mut State, cols: u16, rows: u16, mock: bool) -> Vec<
         Color::Cyan.bold(),
         format!(
             "  {}/{}",
-            sanitize_inline(&v.owner),
-            sanitize_inline(&v.worker)
+            sanitize_inline(&v.worker),
+            sanitize_inline(&v.owner)
         ),
     ));
     hdr0.push((
@@ -584,6 +584,7 @@ mod tests {
     fn test_render_frame_strips_control_injections_and_tracks_scroll_keys() {
         let mut state = State::new(sample_view());
         let raw = String::from_utf8(render_frame(&mut state, 100, 24, true)).unwrap();
+        assert!(raw.contains("greet/alice"));
         assert!(raw.contains("DemoWorkflow"));
         assert!(raw.contains("job-1]9;evil"));
         assert!(!raw.contains("\x1b]9;evil\x07"));

@@ -137,7 +137,7 @@ impl Context {
             .map_err(|e| e.detail())?;
         if !self.catalog.can_write(&self.caller, owner, worker) {
             return Err(format!(
-                "permission denied: '{}' cannot run '{owner}/{worker}'",
+                "permission denied: '{}' cannot run '{worker}/{owner}'",
                 self.caller
             ));
         }
@@ -788,10 +788,10 @@ mod tests {
         }
         assert!(matches!(ctx.parse(" \t"), Ok(None)));
 
-        // Alice does NOT have write on bob/count in mock catalog!
+        // Alice does NOT have write on count/bob in mock catalog!
         assert!(matches!(
             ctx.parse(r#"run count/bob --id run-1 --input-json '{"name":"Alice"}'"#),
-            Err(Error::Clap(_))
+            Err(Error::Clap(err)) if err.to_string().contains("cannot run 'count/bob'")
         ));
     }
 

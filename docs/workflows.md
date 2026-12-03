@@ -7,7 +7,9 @@ deployed lab or to work offline, use the [local QEMU VM](vm.md).
 
 ## Use the interactive shell
 
-Type `workers` to see which workers and workflow aliases you can launch.
+Type `workers` to see available workers, workflow aliases, and access levels.
+Worker selectors use `worker/user`. If an entry shows `write` access, you can
+copy its selector directly into `run`.
 For example, the starter lab has an `example` worker with one public workflow:
 
 ```text
@@ -22,8 +24,8 @@ changes pages. Field help comes from the Rust input type's doc comments.
 - If a worker exports several workflows, Boreal uses its declared default, if
   any. Otherwise, choose an alias in the form. Pass `--workflow ALIAS` to select
   explicitly, for example `--workflow count-characters`.
-- Use `run example/bob` to select another account's worker. Without `/bob`, the
-  shell uses your account.
+- Use `run example/bob` to select Bob's worker. For a worker in your own
+  account, you can omit the `/user` suffix, as in `run example`.
 - If you omit `--id`, Boreal generates a workflow ID.
 - Use `--input-json` to skip the form or to supply input the form cannot
   represent. Use `--no-ask` when you want missing required values to produce an
