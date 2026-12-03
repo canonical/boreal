@@ -72,8 +72,9 @@ of the Boreal input does not affect that downstream identity.
   `temporal-namespace` header or request namespace.
   Only the namespace owner may cancel by client RPC. Children remain in the
   parent's namespace; cross-owner child routes need exact source-worker,
-  queue, and workflow-type grants. A worker serving a foreign namespace cannot
-  issue external signals or cancellations there. The gate does not expose client messaging RPCs;
+  queue, and workflow-type grants. In a foreign namespace, workflow commands
+  may signal or cancel only their own children, as checked by Temporal. The
+  gate does not expose client messaging RPCs;
   query task completion is a worker response, not permission to issue a query.
   Standalone query leases count toward drain but cannot qualify a worker to
   admit new workflow starts. Permitted starts are recorded for updater drain; a closed

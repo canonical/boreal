@@ -593,14 +593,14 @@ async fn authorize_worker_request(
                         }
                     }
                     Some(CommandAttrs::SignalExternalWorkflowExecutionCommandAttributes(attr))
-                        if delegated
+                        if (delegated && !attr.child_workflow_only)
                             || (!attr.namespace.is_empty() && attr.namespace != req.namespace) =>
                     {
                         return Err(deny("cross-namespace external signal denied"));
                     }
                     Some(
                         CommandAttrs::RequestCancelExternalWorkflowExecutionCommandAttributes(attr),
-                    ) if delegated
+                    ) if (delegated && !attr.child_workflow_only)
                         || (!attr.namespace.is_empty() && attr.namespace != req.namespace) =>
                     {
                         return Err(deny("cross-namespace external cancel denied"));
@@ -2527,7 +2527,10 @@ workers:
     #[tokio::test]
     async fn test_delegated_tasks_are_bound_to_namespace_queue_and_vault_owner() {
         use temporalio_common::protos::temporal::api::{
-            command::v1::ScheduleActivityTaskCommandAttributes,
+            command::v1::{
+                RequestCancelExternalWorkflowExecutionCommandAttributes,
+                ScheduleActivityTaskCommandAttributes,
+            },
             common::v1::{ActivityType, WorkflowType},
             taskqueue::v1::TaskQueue,
         };
@@ -2639,6 +2642,23 @@ workers:
             }
             .encode_to_vec()
         };
+        for child_workflow_only in [false, true] {
+            let attributes = CommandAttrs::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                RequestCancelExternalWorkflowExecutionCommandAttributes {
+                    workflow_id: "descendant".into(),
+                    child_workflow_only,
+                    ..Default::default()
+                },
+            );
+            let result = authorize_worker_request(
+                "RespondWorkflowTaskCompleted",
+                &complete(2, attributes),
+                None,
+                &download,
+            )
+            .await;
+            assert_eq!(result.is_ok(), child_workflow_only);
+        }
         for (token, destination, ty, allowed) in [
             (1, "team-a-download", "Download", true),
             (1, "team-a-download", "Suite", false),
