@@ -96,6 +96,7 @@ pkgs.testers.runNixOSTest {
                   package = labWorker.greet-schedule;
                 };
                 permissions.write = [ "bob" ];
+                executionNamespaces = [ "bob" ];
               };
               count = {
                 package = labWorker.count;
@@ -115,8 +116,13 @@ pkgs.testers.runNixOSTest {
               greet = {
                 package = labWorker.greet;
                 schedule.enable = false;
+                childWorkflows."greet/alice" = [ "DemoWorkflow" ];
               };
               count.package = labWorker.count;
+            };
+            vault = {
+              package = labVault.lab-vault;
+              grants.greet = [ "verify-fixture-token" ];
             };
           };
           carol = { };
@@ -144,6 +150,7 @@ pkgs.testers.runNixOSTest {
         "boreal-worker-alice-count.service",
         "boreal-worker-alice-messages.service",
         "boreal-worker-bob-greet.service",
+        "boreal-worker-bob-vault.service",
         "boreal-worker-bob-count.service",
         "sshd.service",
     ]:

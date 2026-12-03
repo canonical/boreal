@@ -481,21 +481,14 @@ def test_ssh_shell_permissions_secrets_and_recovery() -> None:
 
         bob.send(b"cancel bob-del-1/alice\r")
         bob.wait_for(b"only the run owner can cancel")
-        bob.send(b"status bob-del-1/alice\r")
-        bob.wait_for(b"status:      running")
-
+        bob.send(b"status bob-del-1\r")
+        bob.wait_for(b"owner:       bob", b"worker:      greet/alice", b"status:      running")
+        bob.send(b"cancel bob-del-1\r")
+        bob.wait_for(b"Cancel DemoWorkflow 'bob-del-1'", b"[y/N]: ", wait_prompt=False)
+        bob.send(b"y\r")
+        bob.wait_for(b"cancellation requested for DemoWorkflow 'bob-del-1'")
     finally:
         bob.close()
-
-    alice = SshPtySession("alice")
-    try:
-        alice.wait_for(b"Boreal lab shell (alice)")
-        alice.send(b"cancel bob-del-1\r")
-        alice.wait_for(b"Cancel DemoWorkflow 'bob-del-1'", b"[y/N]: ", wait_prompt=False)
-        alice.send(b"y\r")
-        alice.wait_for(b"cancellation requested for DemoWorkflow 'bob-del-1'")
-    finally:
-        alice.close()
 
     # Interactive SSH PTY as carol: list filtering & denied read on count/alice and bob
     carol = SshPtySession("carol")
@@ -571,6 +564,13 @@ def test_workflow_messages() -> None:
     assert f"started MessageWorkflow '{workflow_id}' on messages/alice" in started, started
     status = ssh("carol", "status", target)
     assert "status:      running" in status, status
+
+    ssh("bob", "secrets", "set", "api_tok", stdin="fixture-bob-token")
+    suite = {"name": "delegated-suite", "wait_seconds": 1}
+    output = ssh("bob", "run", "greet", "--id", "delegated-suite", "--input-json", json.dumps(suite), "--follow")
+    assert "Both worker vaults verified their own tokens." in output, output
+    child_status = ssh("bob", "status", "delegated-suite-alice-greet")
+    assert "owner:       bob" in child_status and "worker:      greet/alice" in child_status, child_status
 
     snapshot = ("send-message", "query", workflow_id, "snapshot")
     assert json.loads(ssh("alice", *snapshot)) == initial

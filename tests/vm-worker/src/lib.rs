@@ -121,6 +121,26 @@ impl DemoWorkflow {
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
         let input = ctx.state(|s| s.input.clone());
         reject_invalid(&input)?;
+        if input.name == "delegated-suite" {
+            for queue in ["alice-greet", "bob-greet"] {
+                let options = ChildWorkflowOptions::builder()
+                    .task_queue(queue.to_owned())
+                    .workflow_id(format!("{}-{queue}", ctx.workflow_id()))
+                    .build();
+                ctx.start_child_workflow(
+                    DemoWorkflow::run,
+                    DemoInput {
+                        name: "vault-check".into(),
+                        wait_seconds: 1,
+                    },
+                    options,
+                )
+                .await?
+                .result()
+                .await?;
+            }
+            return Ok("Both worker vaults verified their own tokens.".into());
+        }
         if let Some(child_target) = input.name.strip_prefix("child:") {
             let child_id = format!("{}-child", ctx.workflow_id());
             let started = ctx
@@ -141,7 +161,10 @@ impl DemoWorkflow {
         }
         if input.name == "vault-check" {
             let options = ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(8))
-                .task_queue(worker::vault_task_queue(ctx.namespace()))
+                .task_queue(
+                    worker::vault_task_queue_for(ctx.task_queue(), "greet")
+                        .map_err(ApplicationFailure::new)?,
+                )
                 .do_not_eagerly_execute(true)
                 .build();
             ctx.execute_activity(Vault::verify_fixture_token, (), options)
