@@ -458,7 +458,7 @@ fn complete_launch(mut launch: Launch, ctx: &Context) -> Result<Option<Action>, 
         }
     };
     let package = ctx.run_package(&owner, &worker)?;
-    if launch.workflow.is_none() && package.only_workflow().is_none() {
+    if launch.workflow.is_none() && package.default_workflow().is_none() {
         let names: Vec<_> = package
             .workflows()
             .map(|(alias, _)| alias.to_owned())

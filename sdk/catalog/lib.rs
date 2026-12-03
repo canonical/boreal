@@ -8,6 +8,7 @@ use serde_json::Value;
 pub struct Worker {
     name: &'static str,
     exports: Exports,
+    default_workflow: Option<&'static str>,
 }
 
 enum Exports {
@@ -41,6 +42,7 @@ impl Worker {
         Self {
             name,
             exports: Exports::Legacy(input),
+            default_workflow: None,
         }
     }
 
@@ -48,7 +50,13 @@ impl Worker {
         Self {
             name,
             exports: Exports::Named(exports),
+            default_workflow: None,
         }
+    }
+
+    pub fn with_default_workflow(mut self, alias: &'static str) -> Self {
+        self.default_workflow = Some(alias);
+        self
     }
 }
 
@@ -71,7 +79,20 @@ pub fn render<'a>(workers: impl IntoIterator<Item = &'a Worker>) -> Result<Strin
         if !seen.insert(worker.name) {
             return Err(format!("duplicate schema key '{}'", worker.name));
         }
+        if let Some(alias) = worker.default_workflow {
+            if !valid_name(alias)
+                || !matches!(&worker.exports, Exports::Named(exports) if exports.iter().any(|export| export.alias == alias))
+            {
+                return Err(format!(
+                    "worker '{}' default_workflow must name an exported workflow alias",
+                    worker.name
+                ));
+            }
+        }
         let _ = writeln!(out, "{}:", worker.name);
+        if let Some(alias) = worker.default_workflow {
+            let _ = writeln!(out, "  default_workflow: \"{alias}\"");
+        }
         match &worker.exports {
             Exports::Legacy(input) => write_input(&mut out, worker.name, input, "  ")?,
             Exports::Named(exports) => {

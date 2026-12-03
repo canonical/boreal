@@ -221,6 +221,7 @@ impl Arg {
 pub struct Package {
     name: String,
     workflows: BTreeMap<String, Workflow>,
+    default_workflow: Option<String>,
 }
 
 impl Package {
@@ -242,6 +243,13 @@ impl Package {
         }
     }
 
+    pub fn default_workflow(&self) -> Option<&Workflow> {
+        self.default_workflow
+            .as_ref()
+            .and_then(|alias| self.workflows.get(alias))
+            .or_else(|| self.only_workflow())
+    }
+
     pub fn select(&self, alias: Option<&str>) -> Result<&Workflow, Error> {
         match alias {
             Some(alias) => self.workflows.get(alias).ok_or_else(|| {
@@ -250,7 +258,7 @@ impl Package {
                     self.name
                 ))
             }),
-            None => self.only_workflow().ok_or_else(|| {
+            None => self.default_workflow().ok_or_else(|| {
                 Error::InvalidArgument(format!(
                     "package '{}' requires --workflow ({})",
                     self.name,
@@ -1195,11 +1203,28 @@ fn parse_packages(doc: &Value) -> Result<BTreeMap<String, Package>, Error> {
         } else {
             BTreeMap::from([(name.clone(), parse_workflow(name, pkg_map)?)])
         };
+        let default_workflow = pkg_map
+            .get("default_workflow")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|alias| {
+                        workflows.contains_key(*alias) && pkg_map.contains_key("workflows")
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        Error::InvalidCatalog(format!(
+                            "package '{name}' default_workflow must name an exported workflow alias"
+                        ))
+                    })
+            })
+            .transpose()?;
         packages.insert(
             name.clone(),
             Package {
                 name: name.clone(),
                 workflows,
+                default_workflow,
             },
         );
     }
@@ -1709,6 +1734,30 @@ workers:
         let (_, package) = catalog.worker_and_package("alice", "tools").unwrap();
         assert!(package.select(None).is_err());
         assert!(package.select(Some("missing")).is_err());
+        let with_default = |alias: &str| {
+            let schema = schemas.replacen(
+                "  workflows:",
+                &format!("  default_workflow: {alias}\n  workflows:"),
+                1,
+            );
+            Catalog::from_yaml(&schema, &users)
+        };
+        let default = with_default("say_hello").unwrap();
+        let (_, package_with_default) = default.worker_and_package("alice", "tools").unwrap();
+        assert_eq!(
+            package_with_default.select(None),
+            package.select(Some("say_hello"))
+        );
+        assert_eq!(
+            package_with_default.select(Some("count-objects")),
+            package.select(Some("count-objects"))
+        );
+        for invalid in ["missing", "[]", "null"] {
+            assert!(matches!(
+                with_default(invalid),
+                Err(Error::InvalidCatalog(_))
+            ));
+        }
         for (alias, ty, input) in [
             ("say_hello", "Greet", r#"{"name":"7"}"#),
             ("count-objects", "Count", r#"{"limit":7}"#),

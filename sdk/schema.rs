@@ -30,6 +30,11 @@ impl Worker {
             exports.into_iter().map(|export| export.0).collect(),
         ))
     }
+
+    /// Selects an exported alias when the operator omits `--workflow`.
+    pub fn with_default_workflow(self, alias: &'static str) -> Self {
+        Self(self.0.with_default_workflow(alias))
+    }
 }
 
 impl Workflow {
@@ -113,6 +118,7 @@ mod tests {
 
     worker::main! {
         package = "example",
+        default_workflow = "say_hello",
         workflows = {
             export say_hello: Greeting => "Say hello",
             internal self::Child,
@@ -131,7 +137,7 @@ mod tests {
 
         let yaml = render(&[schema()]).unwrap();
         assert!(
-            yaml.contains("example:\n  workflows:\n    say_hello:\n      workflow: \"Greeting\"")
+            yaml.contains("example:\n  default_workflow: \"say_hello\"\n  workflows:\n    say_hello:\n      workflow: \"Greeting\"")
         );
         assert!(yaml.contains("    count-objects:\n      workflow: \"count-objects\""));
         assert!(!yaml.contains("Child"));

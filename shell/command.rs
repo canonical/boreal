@@ -525,7 +525,7 @@ impl Context {
             };
         };
         let package = self.run_package(owner, worker)?;
-        if launch.workflow.is_none() && package.only_workflow().is_none() && ask {
+        if launch.workflow.is_none() && package.default_workflow().is_none() && ask {
             return Ok(Action::Prompt(Missing::Run(launch)));
         }
         let workflow = package
@@ -642,6 +642,32 @@ mod tests {
             ctx.prepare_run(launch, false),
             Ok(Action::Run { follow: true, .. })
         ));
+    }
+
+    #[test]
+    fn test_launch_selects_configured_default_without_prompting_for_alias() {
+        let catalog = Catalog::from_yaml(
+            "images:\n  default_workflow: ask\n  workflows:\n    ask: {workflow: Ask, args: []}\n    direct: {workflow: Direct, args: []}\n",
+            &std::collections::BTreeMap::from([(
+                "alice".into(),
+                "user: alice\npermissions: {read: false, write: false}\nworkers:\n  image-download: {package: images, permissions: {read: false, write: false}}\n".into(),
+            )]),
+        ).unwrap();
+        let ctx = Context::new(catalog, "alice");
+        for (command, expected) in [
+            ("run image-download --input-json '{}'", None),
+            (
+                "run image-download --workflow direct --input-json '{}'",
+                Some("direct"),
+            ),
+        ] {
+            assert!(
+                matches!(ctx.parse(command), Ok(Some(Action::Run { workflow, .. })) if workflow.as_deref() == expected)
+            );
+            assert!(
+                matches!(ctx.parse_interactive(command), Ok(Some(Action::Run { workflow, .. })) if workflow.as_deref() == expected)
+            );
+        }
     }
 
     #[test]

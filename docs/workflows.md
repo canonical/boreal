@@ -19,8 +19,9 @@ Press Enter to accept a default, Esc to edit a previous answer, or Ctrl+C to
 abandon the form. In a choice list, Up/Down moves the selection and Left/Right
 changes pages. Field help comes from the Rust input type's doc comments.
 
-- If a worker exports several workflows, choose an alias in the form or pass
-  `--workflow ALIAS`, for example `--workflow count-characters`.
+- If a worker exports several workflows, Boreal uses its declared default, if
+  any. Otherwise, choose an alias in the form. Pass `--workflow ALIAS` to select
+  explicitly, for example `--workflow count-characters`.
 - Use `run example/bob` to select another account's worker. Without `/bob`, the
   shell uses your account.
 - If you omit `--id`, Boreal generates a workflow ID.

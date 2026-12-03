@@ -155,7 +155,9 @@ If the `example` package is deployed as `tools`, use
 `run tools --workflow count-characters` to open the form (add `--id job-42` to set the
 workflow ID explicitly). The `workers` command lists the
 available aliases and their arguments. For a worker with one export, omit
-`--workflow`. Handwritten single-workflow schemas and `schema::Worker::new`
+`--workflow`. With several exports, add `default_workflow = "greet",` before
+`workflows` to choose an exported alias when `--workflow` is omitted.
+Handwritten single-workflow schemas and `schema::Worker::new`
 still work without the macro.
 
 The generated catalog keeps each workflow's full Schemars schema. To skip the

@@ -36,6 +36,7 @@ macro_rules! __worker_main {
     (
         @definitions
         package = $package:literal,
+        $(default_workflow = $default:literal,)?
         workflows = {
             $( $kind:ident $name:path $( : $workflow:ty )? $( => $description:literal )? ),+ $(,)?
         },
@@ -55,7 +56,7 @@ macro_rules! __worker_main {
         pub fn schema() -> $crate::schema::Worker {
             $crate::schema::Worker::from_exports($package, [
                 $( $crate::__worker_main!(@export $kind $name $(: $workflow)? $(=> $description)?), )+
-            ].into_iter().flatten().collect())
+            ].into_iter().flatten().collect())$(.with_default_workflow($default))?
         }
     };
     (@register $options:ident, export $alias:path : $workflow:ty => $description:literal) => {
