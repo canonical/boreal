@@ -6,6 +6,9 @@ Use `executionNamespaces` to list the other accounts a worker may serve. An
 SSH launch still requires the worker's `permissions.write`; `run worker/user`
 starts the execution in the SSH caller's namespace. The returned run belongs
 to the caller, not the worker owner. No run history is moved on upgrade.
+When upgrading an existing lab, add `executionNamespaces` to each worker that
+already accepts delegated launches. A `write` grant alone no longer starts a
+run in the worker owner's namespace.
 
 Use `childWorkflows` on the **source** worker for explicit child routes. Keys
 are `worker/user` selectors and values are lists of exported **Temporal type

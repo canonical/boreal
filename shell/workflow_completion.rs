@@ -219,7 +219,7 @@ train-pkg:
     }
 
     #[test]
-    fn test_send_message_completes_kinds_flags_and_own_suffix_only() {
+    fn test_send_message_completes_kinds_flags_and_permitted_accounts() {
         let mut comp = mock_completer();
         for (line, expected) in [
             ("send-", "send-message"),
@@ -227,6 +227,7 @@ train-pkg:
             ("send-message q", "query"),
             ("send-message u", "update"),
             ("send-message signal suite/job/a", "suite/job/alice"),
+            ("send-message signal job/b", "job/bob"),
             ("send-message query job/", "job/alice"),
             ("send-message update job handler --in", "--input-json"),
         ] {
