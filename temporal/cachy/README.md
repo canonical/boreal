@@ -61,9 +61,9 @@ may invoke `cachy-list-images` and `cachy-download-image`. Its package supplies
 staged configs, and the spool.
 
 Before using OEM downloads, configure vault egress to the approved OEM hosts.
-Provision the service owner's `oem-share-sutton-rclone` or
-`oem-share-lyoncore-rclone` secret via `secrets set` with the corresponding
-config bytes on stdin. Each config defines an `oem-share` remote. The vault
+Provision the service owner's `oem-share-rclone.conf` secret via `secrets set`
+with the config bytes on stdin. The config defines the `oem-share.sutton`
+or `oem-share.lyoncore` remotes needed by that vault. The vault
 passes only a staged copy to `rclone`; OAuth/config edits are not persisted.
 Plan spool capacity and an
 operator-managed retention policy before using it with real ISOs. Transfers

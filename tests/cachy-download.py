@@ -35,8 +35,8 @@ def run_fixture(root, packaged_vault):
     passwd.write_text(f"root:x:0:0:Cachy fixture:{home}:/bin/sh\n")
     secrets = home / ".config/boreal/secrets"
     secrets.mkdir(mode=0o700, parents=True)
-    config = secrets / "oem-share-sutton-rclone"
-    config.write_text(f"[oem-share]\ntype = alias\nremote = {root / 'share'}\n")
+    config = secrets / "oem-share-rclone.conf"
+    config.write_text(f"[oem-share.sutton]\ntype = alias\nremote = {root / 'share'}\n")
     config.chmod(0o600)
 
     source = root / "share/releases/resolute"
@@ -72,7 +72,7 @@ copy= hold=
 for arg do
     case "$arg" in
         copyto) copy=yes ;;
-        oem-share:*/cancel/hold.iso) hold=yes ;;
+        oem-share.sutton:*/cancel/hold.iso) hold=yes ;;
     esac
     target=$arg
 done
