@@ -7,6 +7,7 @@ import os
 import pathlib
 import pty
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -15,6 +16,17 @@ import tempfile
 import termios
 import threading
 import time
+
+
+def assert_inline(data):
+    assert b"\r\x1b[J" in data, data
+    for sequence in (b"\x1b[?1049", b"\x1b[2J", b"\x1b[3J"):
+        assert sequence not in data, data
+
+
+def assert_inline_exit(data):
+    assert_inline(data)
+    assert b"\x1b[?2004l\x1b[0m\r\x1b[J\x1b[?25h" in data, data
 
 
 def main():
@@ -269,6 +281,51 @@ def main():
             assert b"--input-json" not in disk_history
             assert b"send-message" not in disk_history
 
+            # The launch form stays inline through resize, paste, and validation.
+            form_id = b"--id: inline-confirmed"
+            os.write(master, b"run greet --id inline-confirmed\r")
+            assert_inline(wait_for(b"\x1b[?2004h", b"Recipient name", form_id))
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 4, 80, 0, 0))
+            os.kill(process.pid, signal.SIGWINCH)
+            compact = wait_for(b"\r\x1b[J", b"name (string): ")
+            assert_inline(compact)
+            assert b"--input:" not in compact
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            os.kill(process.pid, signal.SIGWINCH)
+            assert_inline(wait_for(b"Recipient name", form_id))
+
+            os.write(master, b"\x1b[200~Inline Recipient\x1b[201~")
+            assert_inline(wait_for(b"Inline Recipient", form_id))
+            os.write(master, b"\r")
+            wait_for(b"Durable timer duration", form_id)
+            os.write(master, b"not-an-integer\r")
+            assert_inline(wait_for(b"enter an integer in range", form_id))
+            os.write(master, b"\x150\r")
+            preview = wait_for(b"Enter to start", form_id)
+            assert_inline(preview)
+            assert b"started DemoWorkflow" not in preview
+            os.write(master, b"\r")
+            assert_inline_exit(wait_for(
+                form_id + b"\r\n--input:\r\n  name (string): Inline Recipient",
+                b"[mock] started DemoWorkflow 'inline-confirmed'", ok_arrow,
+            ))
+
+            os.write(master, b"run greet --id inline-cancelled\r")
+            wait_for(b"Recipient name", b"--id: inline-cancelled")
+            os.write(master, b"discard-this-draft")
+            wait_for(b"discard-this-draft", b"--id: inline-cancelled")
+            os.write(master, b"\x03")
+            cancelled = wait_for(ok_arrow)
+            assert_inline_exit(cancelled)
+            assert b"discard-this-draft" not in cancelled
+            assert b"started DemoWorkflow" not in cancelled
+
+            # Standalone text prompts still use their original screen.
+            os.write(master, b"secrets set\r")
+            wait_for(b"\x1b[?1049h", b"Secret name:")
+            os.write(master, b"\x1b")
+            wait_for(b"\x1b[?1049l", ok_arrow)
+
             os.write(master, b"exit\r")
             data = bytearray()
             replies = 0
@@ -383,15 +440,22 @@ def main():
                 expect(f"[mock] started DemoWorkflow 'pager-{i}'".encode(), ok_arrow)
 
             os.write(fd, b"status\r")
-            expect(b"Page 1/2", "› pager-1".encode(), b"pager-5")
+            assert_inline(expect(b"Page 1/2", "› pager-1".encode(), b"pager-5"))
             os.write(fd, b"\x1b[B" * 3)
             expect("› pager-4".encode())
             os.write(fd, b"\x1b[C")
-            expect(b"Page 2/2", "› sample-1".encode())
+            assert_inline(expect(b"Page 2/2", "› sample-1".encode()))
             os.write(fd, b"\x1b[D")
             expect(b"Page 1/2", "› pager-4".encode())
             os.write(fd, b"\r")
-            expect(b"pager-4", ok_arrow)
+            assert_inline_exit(expect(b"workflow ID: pager-4", ok_arrow))
+
+            os.write(fd, b"status\r")
+            assert_inline(expect(b"Page 1/2", "› pager-1".encode()))
+            os.write(fd, b"\x1b")
+            dismissed = expect(ok_arrow)
+            assert_inline_exit(dismissed)
+            assert b"workflow ID:" not in dismissed
 
         run_rc_pty_session("edit_mode: emacs\n", verify_reconnect_and_picker)
 
@@ -650,7 +714,7 @@ def main():
             schema_yaml.chmod(0o600)
             perms_yaml.chmod(0o600)
 
-    print("PTY prompt, editing, history, confirmation, messaging, follow, and secrets: passed")
+    print("PTY prompt, editing, history, forms, pickers, messaging, follow, and secrets: passed")
 
 
 if __name__ == "__main__":
