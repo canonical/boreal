@@ -59,16 +59,22 @@
         }
         // nixpkgs.lib.genAttrs [ "image-download" "image-flash" ] (
           pname:
-          boreal.lib.buildRustWorker pkgs {
-            inherit pname;
-            src = ./temporal;
-            cargoLock.lockFile = ./temporal/Cargo.lock;
-            outputs = [
-              "out"
-              pname
-              "schema"
-            ];
-          }
+          boreal.lib.buildRustWorker pkgs (
+            {
+              inherit pname;
+              src = ./temporal;
+              cargoLock.lockFile = ./temporal/Cargo.lock;
+              outputs = [
+                "out"
+                pname
+                "schema"
+              ];
+            }
+            # Keep the existing deployment pin usable until the framework change is published.
+            // nixpkgs.lib.optionalAttrs (pname == "image-download" && boreal.inputs ? crane) {
+              cacheDependencies = true;
+            }
+          )
         )
         // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           vm = self.nixosConfigurations.vm.config.system.build.vm;

@@ -32,6 +32,14 @@ framework="git+file://$(git -C ../.. rev-parse --show-toplevel)"
 nix flake check --override-input boreal "$framework" --no-write-lock-file
 ```
 
+`image-download` pilots compiled dependency caching with a Boreal revision
+that supports it. To try it before updating the deployment pin, build the
+worker with that same local override:
+
+```sh
+nix build --override-input boreal "$framework" --no-write-lock-file --no-link '.#image-download^*'
+```
+
 For an SSH check, add your public key to the VM's `boreal.vm.devAuthorizedKeys`
 and run `nix run --override-input boreal "$framework" --no-write-lock-file .#vm`.
 Connect as `sutton` on port `2222` to try the fixture flash workflow.
