@@ -853,41 +853,72 @@ fn display_value(value: &Value) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Surface {
+    Inline,
+    Alternate,
+}
+
 struct Screen {
+    surface: Surface,
     restore_cooked_mode: bool,
 }
 
 impl Screen {
-    fn enter() -> Result<Self, String> {
+    fn enter(surface: Surface) -> Result<Self, String> {
         let restore_cooked_mode =
             !terminal::is_raw_mode_enabled().map_err(|e| format!("enter form: {e}"))?;
         if restore_cooked_mode {
             terminal::enable_raw_mode().map_err(|e| format!("enter form: {e}"))?;
         }
         let guard = Self {
+            surface,
             restore_cooked_mode,
         };
-        execute!(
-            io::stdout(),
-            terminal::EnterAlternateScreen,
-            cursor::Hide,
-            event::EnableBracketedPaste
-        )
-        .map_err(|e| format!("enter form: {e}"))?;
+        let result = {
+            let mut out = io::stdout().lock();
+            let switch = match surface {
+                Surface::Inline => Ok(()),
+                Surface::Alternate => queue!(out, terminal::EnterAlternateScreen),
+            };
+            switch.and_then(|()| execute!(out, cursor::Hide, event::EnableBracketedPaste))
+        };
+        result.map_err(|e| format!("enter form: {e}"))?;
         Ok(guard)
+    }
+
+    fn size(&self) -> (usize, usize) {
+        let (width, height) = size();
+        match self.surface {
+            // Leave room for the submitted command wherever possible.
+            Surface::Inline => (width, height.saturating_sub(1).max(1)),
+            Surface::Alternate => (width, height),
+        }
+    }
+
+    fn draw(&self, lines: &[Line], width: usize) -> Result<(), String> {
+        let mut frame = Vec::new();
+        render(&mut frame, self.surface, lines, width).map_err(|e| e.to_string())?;
+        let mut out = io::stdout().lock();
+        out.write_all(&frame)
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
         let mut out = io::stdout().lock();
-        let _ = execute!(
+        let _ = queue!(
             out,
             event::DisableBracketedPaste,
-            SetAttribute(Attribute::Reset),
-            terminal::LeaveAlternateScreen,
-            cursor::Show
+            SetAttribute(Attribute::Reset)
         );
+        let _ = match self.surface {
+            Surface::Inline => clear_inline(&mut out),
+            Surface::Alternate => queue!(out, terminal::LeaveAlternateScreen),
+        };
+        let _ = execute!(out, cursor::Show);
         if self.restore_cooked_mode {
             let _ = terminal::disable_raw_mode();
         }
@@ -1003,6 +1034,7 @@ fn page_size(height: usize) -> usize {
 }
 
 fn render_picker<'a>(
+    screen: &Screen,
     label: &str,
     len: usize,
     index: usize,
@@ -1010,7 +1042,7 @@ fn render_picker<'a>(
     help: Option<&str>,
     back: &str,
 ) -> Result<usize, String> {
-    let (width, height) = size();
+    let (width, height) = screen.size();
     let page_size = page_size(height);
     let page = index / page_size;
     let start = page * page_size;
@@ -1044,29 +1076,57 @@ fn render_picker<'a>(
             format!("↑/↓ move · ←/→ page · Enter accept · Esc {back}"),
         )]);
     }
-    draw(&lines, width)?;
+    screen.draw(&lines, width)?;
     Ok(page_size)
 }
 
-fn draw(lines: &[Line], width: usize) -> Result<(), String> {
-    let mut out = io::stdout().lock();
-    queue!(out, terminal::Clear(ClearType::All)).map_err(|e| e.to_string())?;
-    for (row, line) in lines.iter().enumerate() {
-        queue!(out, cursor::MoveTo(0, row as u16)).map_err(|e| e.to_string())?;
-        let mut space = width;
-        for (attr, text) in line {
-            let text = clip(&clean(text), space, false);
-            queue!(
-                out,
-                SetAttributes(*attr),
-                Print(&text),
-                SetAttribute(Attribute::Reset)
-            )
-            .map_err(|e| e.to_string())?;
-            space = space.saturating_sub(cells(&text));
+fn clear_inline(out: &mut impl Write) -> io::Result<()> {
+    // The cursor rests at the first row after the submitted command. Everything
+    // below it belongs to the prompt, including any rows left by a resize.
+    queue!(out, Print('\r'), terminal::Clear(ClearType::FromCursorDown))
+}
+
+fn render(out: &mut impl Write, surface: Surface, lines: &[Line], width: usize) -> io::Result<()> {
+    match surface {
+        Surface::Inline => {
+            clear_inline(out)?;
+            // Make room using ordinary scrolling before painting any draft
+            // text. Paint back up to the anchor so resize keeps it at the cursor.
+            for _ in 1..lines.len() {
+                queue!(out, Print("\r\n"))?;
+            }
+            for (row, line) in lines.iter().enumerate().rev() {
+                render_line(out, line, width)?;
+                if row > 0 {
+                    queue!(out, cursor::MoveToPreviousLine(1))?;
+                }
+            }
+            queue!(out, Print('\r'))
+        }
+        Surface::Alternate => {
+            queue!(out, terminal::Clear(ClearType::All))?;
+            for (row, line) in lines.iter().enumerate() {
+                queue!(out, cursor::MoveTo(0, row as u16))?;
+                render_line(out, line, width)?;
+            }
+            Ok(())
         }
     }
-    out.flush().map_err(|e| e.to_string())
+}
+
+fn render_line(out: &mut impl Write, line: &Line, width: usize) -> io::Result<()> {
+    let mut space = width;
+    for (attr, text) in line {
+        let text = clip(&clean(text), space, false);
+        queue!(
+            out,
+            SetAttributes(*attr),
+            Print(&text),
+            SetAttribute(Attribute::Reset)
+        )?;
+        space = space.saturating_sub(cells(&text));
+    }
+    Ok(())
 }
 
 fn size() -> (usize, usize) {
@@ -1131,12 +1191,13 @@ fn field_line(field: &Field, label: &str, width: usize) -> Line {
 }
 
 fn render_form(
+    screen: &Screen,
     form: &Form<'_>,
     steps: &[FieldId],
     active: usize,
     error: Option<&str>,
 ) -> Result<(), String> {
-    let (width, height) = size();
+    let (width, height) = screen.size();
     let active_id = steps.get(active).copied();
     let header = if active_id == Some(0) {
         plain("--id:")
@@ -1180,7 +1241,7 @@ fn render_form(
         if let Some(error) = error.filter(|_| height > 1) {
             lines.push(plain(error));
         }
-        return draw(&lines, width);
+        return screen.draw(&lines, width);
     }
     let capacity = height - 3 - usize::from(error.is_some());
     let start = focus.saturating_add(1).saturating_sub(capacity);
@@ -1194,7 +1255,7 @@ fn render_form(
             lines.push(plain(format!("Error: {error}")));
         }
         lines.push(vec![(Attribute::Dim.into(), footer.into())]);
-        return draw(&lines, width);
+        return screen.draw(&lines, width);
     }
     let mut lines = vec![header, plain("--input:")];
     lines.extend(body.into_iter().skip(start).take(capacity));
@@ -1202,7 +1263,7 @@ fn render_form(
         lines.push(plain(format!("Error: {error}")));
     }
     lines.push(vec![(Attribute::Dim.into(), footer.into())]);
-    draw(&lines, width)
+    screen.draw(&lines, width)
 }
 
 fn summary(form: &Form<'_>) -> Result<(), String> {
@@ -1240,7 +1301,7 @@ pub fn run(
     initial: Value,
 ) -> Result<Option<(String, String)>, String> {
     let mut form = Form::new(schema, id, default_id, &initial)?;
-    let screen = Screen::enter()?;
+    let screen = Screen::enter(Surface::Inline)?;
     let mut steps = form.steps();
     let mut active = steps
         .iter()
@@ -1254,6 +1315,7 @@ pub fn run(
         {
             let index = field.selection.index;
             Some(render_picker(
+                &screen,
                 &field.label(),
                 choices.len(),
                 index,
@@ -1265,7 +1327,7 @@ pub fn run(
                 "back",
             )?)
         } else {
-            render_form(&form, &steps, active, error.as_deref())?;
+            render_form(&screen, &form, &steps, active, error.as_deref())?;
             None
         };
         match event::read().map_err(|e| e.to_string())? {
@@ -1345,10 +1407,11 @@ pub fn choose(label: &str, choices: &[String]) -> Result<Option<String>, String>
     if choices.is_empty() {
         return Err("no choices available".into());
     }
-    let _screen = Screen::enter()?;
+    let screen = Screen::enter(Surface::Inline)?;
     let mut selection = Selection::default();
     loop {
         let page_size = render_picker(
+            &screen,
             label,
             choices.len(),
             selection.index,
@@ -1371,11 +1434,11 @@ pub fn choose(label: &str, choices: &[String]) -> Result<Option<String>, String>
 }
 
 pub fn text(label: &str) -> Result<Option<String>, String> {
-    let _screen = Screen::enter()?;
+    let screen = Screen::enter(Surface::Alternate)?;
     let mut draft = None;
     let mut error = None;
     loop {
-        let (width, height) = size();
+        let (width, height) = screen.size();
         let mut lines = vec![text_line(label, draft.as_deref(), None, width)];
         if height > 1 {
             lines.push(if let Some(e) = &error {
@@ -1384,7 +1447,7 @@ pub fn text(label: &str) -> Result<Option<String>, String> {
                 vec![(Attribute::Dim.into(), "Enter accept · Esc cancel".into())]
             });
         }
-        draw(&lines, width)?;
+        screen.draw(&lines, width)?;
         match event::read().map_err(|e| e.to_string())? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if quit(key) || key.code == KeyCode::Esc {
@@ -1405,6 +1468,17 @@ pub fn text(label: &str) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_inline_render_reserves_blank_rows_and_returns_to_anchor() {
+        let mut frame = Vec::new();
+        let rows = [plain("first"), plain("界🙂abc"), plain("last")];
+        render(&mut frame, Surface::Inline, &rows, 5).unwrap();
+        assert_eq!(
+            String::from_utf8(frame).unwrap(),
+            "\r\x1b[J\r\n\r\nlast\x1b[0m\x1b[1F界...\x1b[0m\x1b[1Ffirst\x1b[0m\r"
+        );
+    }
 
     #[test]
     fn test_picker_keeps_the_row_across_short_pages() {
