@@ -48,19 +48,21 @@ for a shared toolchain-file example.
 
 ### Cache compiled Rust dependencies
 
-Set `cacheDependencies = true;` on `buildRustWorker` or `buildRustVault` to
-reuse compiled Cargo dependencies across Rust source edits. The helper uses
-stub workspace and SDK sources for a separate, cacheable build; the final
-build still compiles the real sources, runs the normal tests and feature
-checks, and installs the same outputs. The first build still compiles the
-dependencies. Lockfile, dependency configuration, feature, and toolchain
-changes can invalidate the cache.
+`buildRustWorker` and `buildRustVault` cache compiled Cargo dependencies by
+default for unpatched source trees available at evaluation time, with
+`Cargo.toml` and `Cargo.lock` at the root, standard unpack and patch hooks, and
+vendoring through `cargoLock`. The first build compiles dependencies into a
+separate Nix output. On a Rust-only edit the final build reuses that output,
+compiles the real sources, and runs the same tests, feature checks, and
+installation hooks. Lockfile, feature, and toolchain changes can invalidate
+the cache.
 
-Use this with an unpatched Cargo workspace whose `Cargo.toml` and `Cargo.lock`
-are at `src`. Keep local path dependencies inside `src` (apart from the Boreal
-SDK) and don't rewrite manifests or vendored sources in build hooks. The
-dependency stage does not run custom source or install hooks or precompile
-test-only dependencies. To inspect or prebuild the dependency derivation, use
+Unsupported layouts keep the uncached build by default. Set
+`cacheDependencies = false;` to opt out or `cacheDependencies = true;` to
+require caching and get an error if the layout isn't supported. Keep local
+path dependencies inside `src` (apart from the Boreal SDK) and don't rewrite
+manifests or vendor files in build hooks when caching is enabled. The cache
+does not precompile test-only dependencies. To inspect or prebuild it, use
 the package's `cargoArtifacts` attribute (for example,
 `nix build .#example-worker.cargoArtifacts --no-link`).
 

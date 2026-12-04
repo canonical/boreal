@@ -10,6 +10,46 @@
 }:
 
 let
+  srcPath = toString args.src;
+  unsupportedReason =
+    if (args.patches or [ ]) != [ ] || (args.cargoPatches or [ ]) != [ ] then
+      "requires an unpatched Cargo workspace"
+    else if
+      (args.cargoDeps or null) != null
+      || (args.cargoVendorDir or null) != null
+      || (args.cargoDepsHook or "") != ""
+    then
+      "requires vendoring through cargoLock"
+    else if
+      (args.cargoRoot or null) != null
+      || (args.sourceRoot or null) != null
+      || (args.srcs or [ ]) != [ ]
+      || (args.dontCargoSetupPostUnpack or false) != false
+      || builtins.any (name: (args.${name} or "") != "") [
+        "setSourceRoot"
+        "unpackPhase"
+        "preUnpack"
+        "postUnpack"
+        "patchPhase"
+        "prePatch"
+        "postPatch"
+      ]
+    then
+      "requires the standard source layout and unpack and patch hooks"
+    # Do not realize a generated source just to decide whether to cache it.
+    else if
+      builtins.any (entry: entry ? outputs || entry ? allOutputs) (
+        builtins.attrValues (builtins.getContext srcPath)
+      )
+    then
+      "requires a source tree available at evaluation time"
+    else if
+      !(builtins.pathExists (srcPath + "/Cargo.toml")) || !(builtins.pathExists (srcPath + "/Cargo.lock"))
+    then
+      "requires Cargo.toml and Cargo.lock at the root of src"
+    else
+      null;
+
   craneLib = (crane.mkLib pkgs).overrideScope (
     final: _: {
       # Boreal already uses remarshal for schema checks. Do not bootstrap a
@@ -36,12 +76,7 @@ let
     find "$NIX_BUILD_TOP/$(stripHash "$cargoDeps")" -exec touch -h -d @1 {} +
   '';
   cargoArtifacts =
-    assert pkgs.lib.assertMsg (
-      (args.patches or [ ]) == [ ] && (args.cargoPatches or [ ]) == [ ]
-    ) "cacheDependencies requires an unpatched Cargo workspace";
-    assert pkgs.lib.assertMsg (
-      (args.cargoDeps or null) == null && (args.cargoVendorDir or null) == null
-    ) "cacheDependencies requires vendoring through cargoLock";
+    assert pkgs.lib.assertMsg (unsupportedReason == null) "cacheDependencies ${unsupportedReason}";
     rustPlatform.buildRustPackage (
       common
       // compileArgs
@@ -62,10 +97,10 @@ let
     );
 in
 {
-  inherit cargoArtifacts;
+  inherit cargoArtifacts unsupportedReason;
   buildAttrs = {
     inherit cargoArtifacts cargoBuildFlags;
     nativeBuildInputs = cacheInputs ++ [ craneLib.inheritCargoArtifactsHook ];
-    postPatch = normalizeVendorTimes + (args.postPatch or "");
+    postPatch = normalizeVendorTimes;
   };
 }

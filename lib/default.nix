@@ -164,7 +164,6 @@ in
         pname,
         src,
         cargoLock,
-        cacheDependencies ? false,
         version ? null,
         rustToolchain ? rust.toolchain pkgs,
         rustPlatform ? rust.platform pkgs rustToolchain,
@@ -242,6 +241,7 @@ in
             borealSdkSrc
             ;
         };
+        useCache = args.cacheDependencies or (cached.unsupportedReason == null);
       in
       assert lib.assertMsg (
         !(args ? cargoBuildFlags) && !(args ? buildAndTestSubdir)
@@ -256,7 +256,7 @@ in
       rustPlatform.buildRustPackage (
         passthrough
         // common
-        // lib.optionalAttrs cacheDependencies cached.buildAttrs
+        // lib.optionalAttrs useCache cached.buildAttrs
         // {
           inherit pname;
           cargoTestFlags =
@@ -266,7 +266,7 @@ in
             ];
           passthru =
             (args.passthru or { })
-            // lib.optionalAttrs cacheDependencies {
+            // lib.optionalAttrs useCache {
               inherit (cached) cargoArtifacts;
             }
             // {
