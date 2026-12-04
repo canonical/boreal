@@ -30,6 +30,22 @@ let
   platformOverride = custom // {
     rustPlatform = pkgs.rustPlatform;
   };
+  cached = worker { cacheDependencies = true; };
+  changedSource = worker {
+    cacheDependencies = true;
+    # Removing a declared Rust target's source changes the final build input,
+    # but Crane generates the same stub from the manifest in both cases.
+    src = toString (
+      pkgs.lib.cleanSourceWith {
+        src = fixture.src;
+        filter = path: _: path != toString ./vm-worker/src/lib.rs;
+      }
+    );
+  };
+  changedFeatures = worker {
+    cacheDependencies = true;
+    buildFeatures = [ "boreal-sdk/read-secrets" ];
+  };
   system = pkgs.stdenv.hostPlatform.system;
   frameworkPackages = with self.packages.${system}; [
     boreal-admin
@@ -63,6 +79,19 @@ assert usesToolchain customToolchain (worker custom);
 assert usesToolchain customToolchain (vault custom);
 assert usesNixpkgsPlatform (worker platformOverride);
 assert usesNixpkgsPlatform (vault platformOverride);
+assert !(worker { } ? cargoArtifacts);
+assert cached.drvPath != changedSource.drvPath;
+assert cached.cargoArtifacts.drvPath == changedSource.cargoArtifacts.drvPath;
+assert cached.cargoArtifacts.drvPath != changedFeatures.cargoArtifacts.drvPath;
+assert builtins.all
+  (args: !(builtins.tryEval (worker (args // { cacheDependencies = true; })).drvPath).success)
+  [
+    { patches = [ ./vm-worker/Cargo.toml ]; }
+    { cargoVendorDir = "vendor"; }
+  ];
+assert usesToolchain defaultToolchain cached.cargoArtifacts;
+assert usesNixpkgsPlatform
+  (worker (platformOverride // { cacheDependencies = true; })).cargoArtifacts;
 assert
   (host { }).config.boreal.shellPackage.drvPath == self.packages.${system}.boreal-shell.drvPath;
 assert

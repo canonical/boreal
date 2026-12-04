@@ -46,6 +46,24 @@ Keep the shell toolchain aligned with the build platform when overriding it.
 See the [starter guide](../templates/default/README.md#choosing-a-rust-toolchain)
 for a shared toolchain-file example.
 
+### Cache compiled Rust dependencies
+
+Set `cacheDependencies = true;` on `buildRustWorker` or `buildRustVault` to
+reuse compiled Cargo dependencies across Rust source edits. The helper uses
+stub workspace and SDK sources for a separate, cacheable build; the final
+build still compiles the real sources, runs the normal tests and feature
+checks, and installs the same outputs. The first build still compiles the
+dependencies. Lockfile, dependency configuration, feature, and toolchain
+changes can invalidate the cache.
+
+Use this with an unpatched Cargo workspace whose `Cargo.toml` and `Cargo.lock`
+are at `src`. Keep local path dependencies inside `src` (apart from the Boreal
+SDK) and don't rewrite manifests or vendored sources in build hooks. The
+dependency stage does not run custom source or install hooks or precompile
+test-only dependencies. To inspect or prebuild the dependency derivation, use
+the package's `cargoArtifacts` attribute (for example,
+`nix build .#example-worker.cargoArtifacts --no-link`).
+
 For examples, see [host configuration](host.md), [VM configuration](vm.md),
 [workflow artifacts](artifacts.md), and the [Boreal SDK](../sdk/README.md).
 

@@ -3,6 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    crane.url = "github:ipetkov/crane";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -12,6 +13,7 @@
   outputs =
     {
       self,
+      crane,
       nixpkgs,
       rust-overlay,
       ...
@@ -23,7 +25,14 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       rust = import ./lib/rust.nix { inherit rust-overlay; };
-      borealLib = import ./lib { inherit self nixpkgs rust; };
+      borealLib = import ./lib {
+        inherit
+          self
+          crane
+          nixpkgs
+          rust
+          ;
+      };
       borealModule =
         { pkgs, ... }:
         {

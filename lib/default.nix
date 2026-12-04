@@ -1,5 +1,6 @@
 {
   self,
+  crane,
   nixpkgs,
   rust,
 }:
@@ -163,6 +164,7 @@ in
         pname,
         src,
         cargoLock,
+        cacheDependencies ? false,
         version ? null,
         rustToolchain ? rust.toolchain pkgs,
         rustPlatform ? rust.platform pkgs rustToolchain,
@@ -188,6 +190,7 @@ in
           "src"
           "rustToolchain"
           "rustPlatform"
+          "cacheDependencies"
           "outputs"
           "cargoTestFlags"
           "nativeBuildInputs"
@@ -200,21 +203,13 @@ in
         outputs = args.outputs or ([ "out" ] ++ lib.optional (!vault) "schema" ++ lib.optional vault pname);
         binOutputs = builtins.filter (name: name != "out" && name != "schema") outputs;
         features = args.buildFeatures or [ ];
-      in
-      assert lib.assertMsg (
-        !(args ? cargoBuildFlags) && !(args ? buildAndTestSubdir)
-      ) "Boreal builds select exactly one Cargo package; use pname and buildFeatures";
-      assert lib.assertMsg (builtins.elem "out" outputs) "Boreal Rust builds must include out";
-      assert lib.assertMsg (
-        vault != builtins.elem "schema" outputs
-      ) "buildRustWorker: outputs must include schema";
-      assert lib.assertMsg (
-        !vault || builtins.length binOutputs == 1
-      ) "buildRustVault: exactly one executable output is required";
-      rustPlatform.buildRustPackage (
-        passthrough
-        // {
-          inherit pname cargoLock;
+        linkSdk = sdkSrc: ''
+          mkdir -p "$NIX_BUILD_TOP/.boreal" "$sourceRoot/.boreal"
+          ln -sfn ${sdkSrc} "$NIX_BUILD_TOP/.boreal/boreal-sdk"
+          ln -sfn ${sdkSrc} "$sourceRoot/.boreal/boreal-sdk"
+        '';
+        common = {
+          inherit cargoLock;
           version = resolvedVersion;
           src = lib.cleanSourceWith {
             inherit src;
@@ -229,19 +224,54 @@ in
             "--package"
             pname
           ];
-          cargoTestFlags =
-            args.cargoTestFlags or [
-              "--package"
-              pname
-            ];
           nativeBuildInputs = [
             pkgs.pkg-config
             pkgs.protobuf
           ]
           ++ (args.nativeBuildInputs or [ ]);
-          passthru = (args.passthru or { }) // {
-            borealVault = vault;
-          };
+        };
+        cached = import ./rust-cache.nix {
+          inherit
+            pkgs
+            crane
+            rustPlatform
+            pname
+            args
+            common
+            linkSdk
+            borealSdkSrc
+            ;
+        };
+      in
+      assert lib.assertMsg (
+        !(args ? cargoBuildFlags) && !(args ? buildAndTestSubdir)
+      ) "Boreal builds select exactly one Cargo package; use pname and buildFeatures";
+      assert lib.assertMsg (builtins.elem "out" outputs) "Boreal Rust builds must include out";
+      assert lib.assertMsg (
+        vault != builtins.elem "schema" outputs
+      ) "buildRustWorker: outputs must include schema";
+      assert lib.assertMsg (
+        !vault || builtins.length binOutputs == 1
+      ) "buildRustVault: exactly one executable output is required";
+      rustPlatform.buildRustPackage (
+        passthrough
+        // common
+        // lib.optionalAttrs cacheDependencies cached.buildAttrs
+        // {
+          inherit pname;
+          cargoTestFlags =
+            args.cargoTestFlags or [
+              "--package"
+              pname
+            ];
+          passthru =
+            (args.passthru or { })
+            // lib.optionalAttrs cacheDependencies {
+              inherit (cached) cargoArtifacts;
+            }
+            // {
+              borealVault = vault;
+            };
           preBuild = (args.preBuild or "") + ''
             boreal_features=$(cargo tree --locked --offline --color never --package ${lib.escapeShellArg pname} \
               --target ${lib.escapeShellArg pkgs.stdenv.hostPlatform.rust.rustcTarget} \
@@ -265,12 +295,7 @@ in
               exit 1
             fi
           '';
-          postUnpack = ''
-            mkdir -p "$NIX_BUILD_TOP/.boreal" "$sourceRoot/.boreal"
-            ln -sfn ${borealSdkSrc} "$NIX_BUILD_TOP/.boreal/boreal-sdk"
-            ln -sfn ${borealSdkSrc} "$sourceRoot/.boreal/boreal-sdk"
-          ''
-          + (args.postUnpack or "");
+          postUnpack = linkSdk borealSdkSrc + (args.postUnpack or "");
           outputs = outputs;
           # stdenv fixup expands ${!output}. Hyphenated names such as
           # greet-schedule are valid Nix outputs but not bash identifiers.
