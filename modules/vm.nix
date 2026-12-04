@@ -91,6 +91,12 @@ in
     system.name = lib.mkDefault vmCfg.systemName;
     system.stateVersion = lib.mkDefault "26.05";
     system.switch.enable = lib.mkDefault false;
+    system.build.vmTmux = import ../lib/vm-tmux.nix {
+      pkgs = config.virtualisation.host.pkgs;
+      vm = config.system.build.vm;
+      inherit (vmCfg) sshPort;
+      inherit (config.virtualisation) diskImage;
+    };
 
     boreal.admin = lib.mkIf (config.boreal.role == "central") {
       enable = lib.mkDefault true;
