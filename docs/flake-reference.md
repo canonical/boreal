@@ -26,6 +26,10 @@ moving branches during deployment.
 | `buildRustWorker pkgs { ... }` | Build Temporal worker binaries and schema outputs using the pinned SDK. |
 | `buildRustVault pkgs { ... }` | Build a separate, activity-only [vault worker package](vault.md#configure-a-vault). |
 
+`mkVm` exposes the stock QEMU launcher as `config.system.build.vm` and the
+optional tmux launcher as `config.system.build.vmTmux`. See the [VM guide](vm.md#launch-with-tmux)
+for the `nix run .#vm.tmux` package wiring.
+
 ### Rust toolchains
 
 `mkDevShell`, `buildRustWorker`, and `buildRustVault` default to the same

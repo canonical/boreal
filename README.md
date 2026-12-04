@@ -30,27 +30,27 @@ git init
 git add .
 ```
 
-Add your SSH public key to `boreal.vm.devAuthorizedKeys` in `flake.nix`. While
-connected, build the VM and keep the output link. Then launch it directly,
-even when the lab server is unreachable:
+Add your SSH public key to `boreal.vm.devAuthorizedKeys` in `flake.nix`. Run
+`nix run .#vm.tmux` to open the VM console and a host shell in two tmux windows.
+To launch without resolving flake inputs later, build the launcher while
+connected and keep the output link:
 
 ```sh
-nix build .#vm --out-link result-vm
-NIX_DISK_IMAGE="$PWD/lab-vm.qcow2" ./result-vm/bin/run-lab-vm
+nix build .#vm.tmux --out-link result-vm
+NIX_DISK_IMAGE="$PWD/lab-vm.qcow2" ./result-vm/bin/run-lab-vm-tmux
 ```
 
-In another terminal, submit a workflow over SSH and check its result:
+In the `shell` window, submit a workflow over SSH and check its result:
 
 ```sh
-ssh -T -p 2222 alice@127.0.0.1 'run example --id local-1 --input-json -' <<'JSON'
-{"message":"hello"}
-JSON
-ssh -T -p 2222 alice@127.0.0.1 'result local-1'
+vm-ssh alice run example --id local-1 --input-json '{"message":"hello"}'
+vm-ssh alice result local-1
 ```
 
 `run` returns after submission. Once the workflow completes, `result` returns
-`Processed: hello`. See the [VM guide](docs/vm.md) for shutdown, persistence, and
-the limits of offline execution.
+`Processed: hello`. Use `vm-ssh admin poweroff` to shut down the guest, or
+`nix run .#vm` to launch it without tmux. See the [VM guide](docs/vm.md) for
+persistence and the limits of offline execution.
 
 ## Where to go next
 

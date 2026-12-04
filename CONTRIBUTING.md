@@ -24,7 +24,8 @@ cargo test --manifest-path updater/Cargo.toml --locked
 - **SDK features:** See the [SDK checks](sdk/README.md#checks)
   for `schema` and `read-secrets` coverage.
 - **Flake and module changes:** Run `nix flake check`. The flake defines
-  module, template, and artifact checks, plus a VM check on `x86_64-linux`.
+  module, template, artifact, and tmux launcher checks, plus a VM check on
+  `x86_64-linux`.
 - **Terminal changes:** Build the shell and run the PTY suite with Python 3.
   On a local terminal outside SSH, `nix run .#boreal-shell` opens the standalone
   mock preview if `/etc/boreal` is absent.

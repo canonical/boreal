@@ -40,12 +40,48 @@ nixosConfigurations.boreal-vm = boreal.lib.mkVm {
   switch a host machine, uses an isolated Nix store image, disables shared host
   directories, and forwards `127.0.0.1:<sshPort>` to guest SSH port `22`.
 
+## Launch with tmux
+
+The starter exposes `nix run .#vm.tmux` alongside the stock QEMU launcher,
+`nix run .#vm`. To add the same shortcut to an existing downstream, keep its
+package output name and add `tmux` to the VM derivation. For example:
+
+```nix
+packages.x86_64-linux.vm =
+  let
+    inherit (self.nixosConfigurations.boreal-vm.config.system) build;
+  in
+  build.vm // { tmux = build.vmTmux; };
+```
+
+The launcher opens the `shell` window first, with `vm-ssh` on `PATH`. Switch to
+the `vm` window with `Ctrl-b n` to watch the boot console. After guest SSH
+starts, use your configured developer key (for example, through `ssh-agent`):
+
+```sh
+vm-ssh alice
+vm-ssh alice run example --input-json '{"message":"hello"}'
+vm-ssh admin poweroff
+```
+
+`vm-ssh` uses the configured loopback port and normal SSH host-key verification.
+Without a command it opens the interactive Boreal shell. With a command it
+preserves arguments and passes stdin through for `--input-json -` or
+`secrets set <name>`.
+
+Detach with `Ctrl-b d` and rerun the same launch command from the same directory
+to reattach. A different launch that uses the same port is rejected while the
+session exists. Clean shutdown closes the `vm` window; exit the `shell` window
+to end the session. A failed VM stays visible in the `vm` window for diagnosis.
+
 ## Prepare and launch offline
 
 Build the VM while connected, with the workers and SSH public keys you need.
 Keep the output link so Nix retains the launcher and its dependencies. The
-launcher can then run directly without resolving flake inputs. For example,
-from the framework checkout with the `downstreams/demo-lab` worktree present:
+launcher can then run directly without resolving flake inputs. For the starter's
+tmux launcher, build `nix build .#vm.tmux --out-link result-vm` and run
+`./result-vm/bin/run-lab-vm-tmux`. For the stock launcher, for example from the
+framework checkout with the `downstreams/demo-lab` worktree present:
 
 ```sh
 mkdir -p "$HOME/boreal-vm"
@@ -72,7 +108,7 @@ downstream worktree's `README.md` for its SSH and fixture setup.
 
 ## Interact over SSH and shut down
 
-From another terminal on the host:
+When using the stock launcher, open another terminal on the host:
 
 ```sh
 # Interactive restricted lab shell:

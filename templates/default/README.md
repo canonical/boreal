@@ -43,24 +43,24 @@ test deployment behavior. The starter VM targets `x86_64-linux`.
    local `file://` paths are not written into `flake.lock`.)*
 
 4. Run workflows locally in the QEMU VM:
-   - Set `boreal.vm.devAuthorizedKeys` in `flake.nix` (or `users.<user>.keys` in
-     `lab.nix`) to your public SSH key. Build while connected and keep the
-     output link, then launch directly (no connection to the lab is needed):
+   - Add your public SSH key to `boreal.vm.devAuthorizedKeys` in `flake.nix` and
+     run `nix run .#vm.tmux`. For offline use, build while connected, keep the
+     output link, and launch directly:
 
      ```sh
-     nix build .#vm --out-link result-vm
-     NIX_DISK_IMAGE="$PWD/lab-vm.qcow2" ./result-vm/bin/run-lab-vm
+     nix build .#vm.tmux --out-link result-vm
+     NIX_DISK_IMAGE="$PWD/lab-vm.qcow2" ./result-vm/bin/run-lab-vm-tmux
      ```
 
-   - SSH into the guest on `127.0.0.1:2222`:
+   - Use `vm-ssh` in the tmux `shell` window after the VM boots:
 
      ```sh
-     ssh -p 2222 alice@127.0.0.1
-     # At the Boreal prompt: run example
-     # After the workflow finishes, exit the shell before shutting down.
-     ssh -p 2222 admin@127.0.0.1 services
-     ssh -p 2222 admin@127.0.0.1 poweroff
+     vm-ssh alice run example --input-json '{"message":"hello"}'
+     vm-ssh admin services
+     vm-ssh admin poweroff  # After the workflow finishes.
      ```
+
+     Use `nix run .#vm` if you just want the stock QEMU launcher without tmux.
 
 5. Deploy and stage updates:
    - Add `./hosts/<hostname>.nix` (importing `hardware-configuration.nix`,
