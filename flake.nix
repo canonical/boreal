@@ -62,7 +62,10 @@
           }
         )
         // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-          vm = self.nixosConfigurations.vm.config.system.build.vm;
+          vm = let
+            inherit (self.nixosConfigurations.vm.config.system) build;
+          in
+            build.vm // { tmux = build.vmTmux; };
         }
       );
 
