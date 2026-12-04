@@ -45,6 +45,7 @@ let
   changedFeatures = worker {
     buildFeatures = [ "boreal-sdk/read-secrets" ];
   };
+  wrappedVault = vault { runtimeInputs = [ pkgs.hello ]; };
   system = pkgs.stdenv.hostPlatform.system;
   frameworkPackages = with self.packages.${system}; [
     boreal-admin
@@ -80,6 +81,9 @@ assert usesNixpkgsPlatform (worker platformOverride);
 assert usesNixpkgsPlatform (vault platformOverride);
 assert !(uncached ? cargoArtifacts);
 assert (vault { } ? cargoArtifacts);
+assert wrappedVault.drvPath != (vault { }).drvPath;
+assert wrappedVault.cargoArtifacts.drvPath == (vault { }).cargoArtifacts.drvPath;
+assert !(builtins.tryEval (worker { runtimeInputs = [ pkgs.hello ]; }).drvPath).success;
 assert cached.drvPath == (worker { cacheDependencies = true; }).drvPath;
 assert cached.drvPath != changedSource.drvPath;
 assert cached.cargoArtifacts.drvPath == changedSource.cargoArtifacts.drvPath;

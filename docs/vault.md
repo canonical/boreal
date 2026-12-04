@@ -47,6 +47,13 @@ made by callers or subprocesses. The older `secret::read` and `secret::read_byte
 functions return unguarded values and are deprecated.
 No schema binary is needed because the shell cannot launch the vault directly.
 
+If the vault invokes tools at runtime, set `runtimeInputs` on `buildRustVault`,
+for example `runtimeInputs = [ pkgs.rclone ];`. The helper wraps the executable
+with `PATH` set to those packages' `bin` directories; it does not inherit the
+caller's `PATH`. Runtime inputs belong to the executable's closure, not the
+compiled Cargo dependency cache. Leave the list empty (the default) to install
+the executable without a wrapper.
+
 ```nix
 let
   vault = boreal.lib.buildRustVault pkgs {

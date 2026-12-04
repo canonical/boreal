@@ -164,6 +164,7 @@ in
         pname,
         src,
         cargoLock,
+        runtimeInputs ? [ ],
         version ? null,
         rustToolchain ? rust.toolchain pkgs,
         rustPlatform ? rust.platform pkgs rustToolchain,
@@ -190,6 +191,7 @@ in
           "rustToolchain"
           "rustPlatform"
           "cacheDependencies"
+          "runtimeInputs"
           "outputs"
           "cargoTestFlags"
           "nativeBuildInputs"
@@ -242,6 +244,7 @@ in
             ;
         };
         useCache = args.cacheDependencies or (cached.unsupportedReason == null);
+        cacheAttrs = lib.optionalAttrs useCache cached.buildAttrs;
       in
       assert lib.assertMsg (
         !(args ? cargoBuildFlags) && !(args ? buildAndTestSubdir)
@@ -253,10 +256,18 @@ in
       assert lib.assertMsg (
         !vault || builtins.length binOutputs == 1
       ) "buildRustVault: exactly one executable output is required";
+      assert lib.assertMsg (
+        vault || runtimeInputs == [ ]
+      ) "runtimeInputs is only supported by buildRustVault";
       rustPlatform.buildRustPackage (
         passthrough
         // common
-        // lib.optionalAttrs useCache cached.buildAttrs
+        // cacheAttrs
+        // lib.optionalAttrs (runtimeInputs != [ ]) {
+          nativeBuildInputs = (cacheAttrs.nativeBuildInputs or common.nativeBuildInputs) ++ [
+            pkgs.makeWrapper
+          ];
+        }
         // {
           inherit pname;
           cargoTestFlags =
@@ -328,7 +339,17 @@ in
                   find "$prefix" -type f -executable -exec strip -S -p {} + || true
                 done
               fi
-            '';
+            ''
+            + lib.optionalString (runtimeInputs != [ ]) (
+              let
+                name = builtins.head binOutputs;
+              in
+              ''
+                dest="$(printenv ${lib.escapeShellArg name})"
+                wrapProgram "$dest/bin/"${lib.escapeShellArg name} \
+                  --set PATH ${lib.escapeShellArg (lib.makeBinPath runtimeInputs)}
+              ''
+            );
           meta = {
             mainProgram = pname;
           }
