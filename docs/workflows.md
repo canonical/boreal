@@ -16,10 +16,12 @@ For example, the starter lab has an `example` worker with one public workflow:
 run example --id job-42
 ```
 
+Forms and choice lists open below the command without clearing earlier output.
 The form asks for input and shows a summary. Nothing starts until you confirm.
 Press Enter to accept a default, Esc to edit a previous answer, or Ctrl+C to
-abandon the form. In a choice list, Up/Down moves the selection and Left/Right
-changes pages. Field help comes from the Rust input type's doc comments.
+abandon the form without printing the draft. In a choice list, Up/Down moves
+the selection and Left/Right changes pages. Field help comes from the Rust
+input type's doc comments.
 
 - If a worker exports several workflows, Boreal uses its declared default, if
   any. Otherwise, choose an alias in the form. Pass `--workflow ALIAS` to select
