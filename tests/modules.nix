@@ -813,6 +813,7 @@ assert !vm.system.switch.enable;
 assert vm.system.name == "boreal";
 assert vm.networking.hostName == "boreal-vm";
 assert vm.system.build.vm.meta.mainProgram == "run-boreal-vm";
+assert vm.system.build.vmTmux.meta.mainProgram == "run-boreal-vm-tmux";
 assert vm.virtualisation.diskImage == "./boreal-vm.qcow2";
 assert !vm.services.openssh.settings.PasswordAuthentication;
 assert !vm.services.openssh.settings.KbdInteractiveAuthentication;

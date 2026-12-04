@@ -98,6 +98,7 @@
             templateOutputs.checks.${system}.lab
           );
           artifacts = import ./tests/artifacts.nix { inherit pkgs; };
+          vm-tmux = import ./tests/vm-tmux.nix { inherit pkgs; };
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           vm = import ./tests/vm.nix {
