@@ -45,36 +45,21 @@
             pname = "cachy-vault";
             src = ./temporal;
             cargoLock.lockFile = ./temporal/Cargo.lock;
-            buildInputs = [ pkgs.rclone ];
-            nativeBuildInputs = [ pkgs.makeWrapper ];
-            postInstall = ''
-              # Boreal moves the launcher from out/bin to the executable output.
-              vault_out="$(printenv cachy-vault)"
-              mkdir -p "$vault_out/libexec"
-              mv "$out/bin/cachy-vault" "$vault_out/libexec/cachy-vault"
-              makeWrapper "$vault_out/libexec/cachy-vault" "$out/bin/cachy-vault" \
-                --set PATH ${nixpkgs.lib.escapeShellArg (nixpkgs.lib.makeBinPath [ pkgs.rclone ])}
-            '';
+            runtimeInputs = [ pkgs.rclone ];
           };
         }
         // nixpkgs.lib.genAttrs [ "image-download" "image-flash" ] (
           pname:
-          boreal.lib.buildRustWorker pkgs (
-            {
-              inherit pname;
-              src = ./temporal;
-              cargoLock.lockFile = ./temporal/Cargo.lock;
-              outputs = [
-                "out"
-                pname
-                "schema"
-              ];
-            }
-            # Keep the existing deployment pin usable until the framework change is published.
-            // nixpkgs.lib.optionalAttrs (pname == "image-download" && boreal.inputs ? crane) {
-              cacheDependencies = true;
-            }
-          )
+          boreal.lib.buildRustWorker pkgs {
+            inherit pname;
+            src = ./temporal;
+            cargoLock.lockFile = ./temporal/Cargo.lock;
+            outputs = [
+              "out"
+              pname
+              "schema"
+            ];
+          }
         )
         // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           vm = self.nixosConfigurations.vm.config.system.build.vm;
