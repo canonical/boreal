@@ -15,6 +15,11 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMESPACE = "cachy-fixture"
+SUTTON = "oem-share.sutton"
+LYONCORE = "oem-share.lyoncore"
+OEM_A = "releases/resolute/sutton-resolute-oem-26.04a"
+OEM_B = "releases/resolute/sutton-resolute-oem-26.04b"
+BOOTSTRAP = "github-artifacts/oem-pc-image-builder/bootstrap-resolute-generic-hwe-26.04"
 
 
 def wait_for(predicate):
@@ -27,7 +32,7 @@ def wait_for(predicate):
     raise AssertionError("timed out waiting for fixture")
 
 
-def run_fixture(root, packaged_vault, delegated):
+def run_fixture(root, packaged_vault, delegated, legacy_worker):
     execution_namespace = "cachy-caller" if delegated else NAMESPACE
     home, runtime, spool, empty, cache = (root / name for name in ("home", "runtime", "spool", "empty", "cache"))
     for path in (home, runtime, spool, empty, cache):
@@ -37,21 +42,30 @@ def run_fixture(root, packaged_vault, delegated):
     secrets = home / ".config/boreal/secrets"
     secrets.mkdir(mode=0o700, parents=True)
     config = secrets / "oem-share-rclone.conf"
-    config.write_text(f"[oem-share.sutton]\ntype = alias\nremote = {root / 'share'}\n")
+    config.write_text(f"[{SUTTON}]\ntype = alias\nremote = {root / 'sutton'}\n"
+                      f"[{LYONCORE}]\ntype = alias\nremote = {root / 'lyoncore'}\n")
     config.chmod(0o600)
 
-    source = root / "share/releases/resolute"
-    original = b"original fixture ISO"
-    for relative, content in {
-        "build-1/a.iso": original,
-        "build-1/z.iso": b"second image",
-        "build-2/b.iso": b"new build fixture ISO",
-        "cancel/hold.iso": b"fixture ISO to interrupt",
-        "latest": b"branch/build-1\r\n",
-    }.items():
-        path = source / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
+    def populate(parent, files):
+        for relative, content in files.items():
+            path = parent / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    source = root / "sutton" / OEM_B
+    build_1 = {"a.iso": b"original fixture ISO", "z.iso": b"second fixture ISO",
+               "meta/SHA256SUMS": b"fixture checksums", "meta/nested/build.log": b"fixture log"}
+    build_2 = {"b.iso": b"new build fixture ISO"}
+    populate(source / "20261127-1458", build_1)
+    (source / "20261127-1458/empty").mkdir()
+    populate(source / "20261128-1500", build_2)
+    populate(source, {"latest": b"20261127-1458\n", "stray.iso": b"not in a build"})
+    populate(root / "sutton" / OEM_A / "20261125-1200", {"a.iso": b"fixture A"})
+    populate(root / "lyoncore" / BOOTSTRAP / "20261126-1000", {"a.iso": b"bootstrap fixture"})
+    populate(root / "lyoncore/custom/build with spaces", {"a.iso": b"custom fixture"})
+    populate(root / "sutton/tests", {"cancel-build/hold.iso": b"fixture to interrupt",
+                                     "partial-build/hold.iso": b"fixture for size mismatch"})
+    populate(root / "sutton/releases/resolute/legacy", {"a.iso": b"legacy fixture"})
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -69,18 +83,23 @@ def run_fixture(root, packaged_vault, delegated):
         vault_path.mkdir()
         wrapper = vault_path / "rclone"
         wrapper.write_text(f"""#!{tools['sh']}
-copy= hold=
+copy= action=
 for arg do
     case "$arg" in
-        copyto) copy=yes ;;
-        oem-share.sutton:*/cancel/hold.iso) hold=yes ;;
+        copy) copy=yes ;;
+        {SUTTON}:tests/cancel-build) action=cancel ;;
+        {SUTTON}:tests/partial-build) action=partial ;;
     esac
     target=$arg
 done
-if [ "$copy:$hold" = yes:yes ]; then
-    printf partial > "$target"
-    exec {shlex.quote(tools['sleep'])} 60
-fi
+case "$copy:$action" in
+    yes:cancel)
+        printf partial > "$target/hold.iso"
+        exec {shlex.quote(tools['sleep'])} 60 ;;
+    yes:partial)
+        printf partial > "$target/hold.iso"
+        exit 0 ;;
+esac
 exec {shlex.quote(tools['rclone'])} "$@"
 """)
         wrapper.chmod(0o700)
@@ -120,14 +139,16 @@ exec {shlex.quote(tools['rclone'])} "$@"
             return payload
         return document["result"]
 
-    def stored(receipt, path, content):
+    def stored(receipt, path, files, directories=()):
         assert receipt["source"] == path, receipt
-        assert receipt["bytes"] == len(content), receipt
-        reference = receipt["image_ref"].removeprefix("cachy-local:")
-        assert reference != receipt["image_ref"], receipt
-        file = spool / f"{reference}.iso"
-        assert file.read_bytes() == content
-        assert file.stat().st_mode & 0o777 == 0o600
+        assert receipt["bytes"] == sum(map(len, files.values())), receipt
+        reference = receipt["directory_ref"]
+        assert reference.startswith("cachy-local-dir:"), receipt
+        tree = spool / reference.removeprefix("cachy-local-dir:")
+        assert tree.stat().st_mode & 0o777 == 0o700
+        assert {str(item.relative_to(tree)): item.read_bytes()
+                for item in tree.rglob("*") if item.is_file()} == files
+        assert all((tree / name).is_dir() for name in directories)
 
     with ExitStack() as stack:
         logs = []
@@ -147,6 +168,7 @@ exec {shlex.quote(tools['rclone'])} "$@"
                     process.wait()
 
             stack.callback(cleanup)
+            return cleanup
 
         launch("server", tools["temporal"], "server", "start-dev", "--headless", "--ip", "127.0.0.1",
                "--port", str(port), "--namespace", NAMESPACE)
@@ -154,8 +176,6 @@ exec {shlex.quote(tools['rclone'])} "$@"
             wait_for(lambda: cli("operator", "cluster", "health", check=False).returncode == 0)
             if delegated:
                 cli("operator", "namespace", "create")
-            launch("download-worker", target / "image-download", "image-download",
-                   variables=dict(env, STATE_DIRECTORY=str(cache)))
             launch("flash-worker", target / "image-flash", "image-flash")
             launch("vault", tools["unshare"], "--user", "--map-root-user", "--mount", tools["sh"], "-ec",
                    'mount --bind "$1" /etc/passwd; '
@@ -164,50 +184,93 @@ exec {shlex.quote(tools['rclone'])} "$@"
                    'export PATH="$4"; exec "$3"',
                    "sh", passwd, empty, vault, vault_path)
 
-            workflow("image-download", "interactive", share="sutton", directory="latest")
+            def snapshot(job):
+                return output("query", job, "--type", "candidates")
 
-            def snapshot():
-                return output("query", "interactive", "--type", "candidates")
-
-            def signal(candidate_id):
-                cli("workflow", "signal", "--workflow-id", "interactive", "--name", "select-image",
+            def signal(job, candidate_id):
+                cli("workflow", "signal", "--workflow-id", job, "--name", "select-image",
                     "--input", json.dumps({"candidate_id": candidate_id}))
 
-            def waiting():
-                state = snapshot()
-                return state if state["status"] == "waiting" else None
+            def waiting(job):
+                def status():
+                    state = snapshot(job)
+                    return state if state["status"] == "waiting" else None
+                return wait_for(status)
 
-            ready = wait_for(waiting)
-            assert [entry["source"] for entry in ready["candidates"]] == ["build-1/a.iso", "build-1/z.iso"]
-            signal(99)
-            wait_for(lambda: snapshot().get("rejection", {}) == {"candidate_id": 99, "reason": "unknown candidate id"})
-            (source / "latest").write_text("build-2\n")
-            signal(1)
-            stored(output("result", "interactive"), "build-1/a.iso", original)
+            download_env = dict(env, STATE_DIRECTORY=str(cache))
+            if legacy_worker:
+                stop_legacy = launch("legacy-worker", legacy_worker, "image-download", variables=download_env)
+            else:
+                launch("download-worker", target / "image-download", "image-download", variables=download_env)
+            workflow("image-download", "legacy", share="sutton", directory="legacy")
+            assert waiting("legacy")["candidates"] == [{"id": 1, "source": "legacy/a.iso", "bytes": 14}]
+            if legacy_worker:
+                stop_legacy()
+                launch("download-worker", target / "image-download", "image-download", variables=download_env)
+            signal("legacy", 1)
+            receipt = output("result", "legacy")
+            assert receipt["source"] == "legacy/a.iso" and receipt["bytes"] == 14, receipt
+            reference = receipt["image_ref"]
+            assert reference.startswith("cachy-local:"), receipt
+            assert (spool / f"{reference.removeprefix('cachy-local:')}.iso").read_bytes() == b"legacy fixture"
 
-            workflow("image-download", "cached", share="sutton", directory="latest")
+            scope = f"{SUTTON}:{OEM_B}"
+            first = f"{scope}/20261127-1458"
+            second = f"{scope}/20261128-1500"
+            workflow("image-download", "interactive", source="oem-26.04b")
+            ready = waiting("interactive")
+            assert ready["candidates"] == [{"id": 1, "source": first}, {"id": 2, "source": second}]
+            signal("interactive", 99)
+            wait_for(lambda: snapshot("interactive").get("rejection") == {"candidate_id": 99, "reason": "unknown candidate id"})
+            populate(source / "20261126-1000", {"new.iso": b"inserted after listing"})
+            (source / "latest").write_text("20261128-1500\n")
+            signal("interactive", 1)
+            stored(output("result", "interactive"), first, build_1, ["empty"])
 
-            def cached():
-                state = output("query", "cached", "--type", "candidates")
-                return state if state["status"] == "waiting" else None
+            hidden = config.with_suffix(".hidden")
+            config.rename(hidden)
+            try:
+                workflow("image-download", "cached", source={"custom": scope + "/"})
+                assert waiting("cached")["candidates"] == ready["candidates"]
+                cli("workflow", "cancel", "--workflow-id", "cached")
+            finally:
+                hidden.rename(config)
 
-            assert wait_for(cached)["candidates"] == ready["candidates"]
-            cli("workflow", "cancel", "--workflow-id", "cached")
+            for job, preset, expected in [
+                ("oem-a", "oem-26.04a", f"{SUTTON}:{OEM_A}/20261125-1200"),
+                ("bootstrap", "bootstrap", f"{LYONCORE}:{BOOTSTRAP}/20261126-1000"),
+                ("custom", {"custom": f"{LYONCORE}:custom"}, f"{LYONCORE}:custom/build with spaces"),
+            ]:
+                workflow("image-download", job, source=preset)
+                assert waiting(job)["candidates"] == [{"id": 1, "source": expected}]
+                cli("workflow", "cancel", "--workflow-id", job)
 
-            workflow("image-download-direct", "direct", share="sutton", source="latest")
-            stored(output("result", "direct"), "build-2/b.iso", b"new build fixture ISO")
+            workflow("image-download-direct", "direct", source=second)
+            stored(output("result", "direct"), second, build_2)
+            history = json.loads(cli("workflow", "show", "--workflow-id", "direct", "--output", "json").stdout)
+            scheduled = [event["activityTaskScheduledEventAttributes"]["activityType"]["name"]
+                         for event in history["events"] if "activityTaskScheduledEventAttributes" in event]
+            assert scheduled == ["cachy-download-build"], scheduled
 
-            workflow("image-download-direct", "ambiguous", share="sutton", source="build-1")
-            err = cli("workflow", "result", "--workflow-id", "ambiguous", check=False)
-            assert err.returncode != 0 and "exactly one ISO" in err.stdout + err.stderr, err
+            for job, path, expected in [
+                ("single-file", f"{second}/b.iso", "source is not a build directory"),
+                ("latest-file", f"{scope}/latest", "source is not a build directory"),
+                ("unauthorized", "other:builds/test", "invalid OEM build directory"),
+            ]:
+                workflow("image-download-direct", job, source=path)
+                err = cli("workflow", "result", "--workflow-id", job, check=False)
+                assert err.returncode != 0 and expected in err.stdout + err.stderr, err
 
             if packaged_vault is None:
-                workflow("image-download-direct", "cancelled", share="sutton", source="cancel/hold.iso")
-                wait_for(lambda: list(spool.glob(".transfer-*/image.iso")))
+                workflow("image-download-direct", "partial", source=f"{SUTTON}:tests/partial-build")
+                err = cli("workflow", "result", "--workflow-id", "partial", check=False)
+                assert err.returncode != 0 and "does not match its file count and size" in err.stdout + err.stderr, err
+                workflow("image-download-direct", "cancelled", source=f"{SUTTON}:tests/cancel-build")
+                wait_for(lambda: list(spool.glob(".transfer-*/build/hold.iso")))
                 cli("workflow", "cancel", "--workflow-id", "cancelled")
                 err = cli("workflow", "result", "--workflow-id", "cancelled", check=False)
                 assert err.returncode != 0 and "cancel" in (err.stdout + err.stderr).lower(), err
-            assert len(list(spool.glob("*.iso"))) == 2
+            assert len(list(spool.iterdir())) == 3
             assert not list(spool.glob(".transfer-*")) and not list(runtime.iterdir())
 
             workflow("image-flash-ask", "flash", worker="image-flash")
@@ -226,6 +289,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, help="Use the packaged vault executable")
     parser.add_argument("--delegated", action="store_true", help="Run in a namespace other than the worker owner's; requires the multi-namespace SDK")
+    parser.add_argument("--legacy-worker", type=Path, help="Start a legacy ISO run on the old image-download binary, then replay it on the new worker")
     options = parser.parse_args()
     vault = options.vault.absolute() if options.vault else None
     command = ["cargo", "build", "--locked", "--manifest-path", "temporal/Cargo.toml",
@@ -235,5 +299,6 @@ if __name__ == "__main__":
     subprocess.run(command, cwd=ROOT, check=True)
     preferred = Path(os.environ.get("TMPDIR", "/tmp")) / "opencode"
     with tempfile.TemporaryDirectory(prefix="cachy-download-", dir=preferred if preferred.is_dir() else None) as temp:
-        run_fixture(Path(temp).resolve(), vault, options.delegated)
+        legacy = options.legacy_worker.absolute() if options.legacy_worker else None
+        run_fixture(Path(temp).resolve(), vault, options.delegated, legacy)
     print("Cachy download smoke test passed")

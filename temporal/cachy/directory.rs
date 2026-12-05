@@ -168,11 +168,17 @@ mod tests {
     #[test]
     fn test_public_schemas_hide_legacy_iso_inputs() {
         let browse = schemars::schema_for!(BrowseInput);
-        assert_eq!(browse["required"], serde_json::json!(["source"]));
-        assert!(browse["properties"].get("share").is_none());
+        assert_eq!(browse.as_value()["required"], serde_json::json!(["source"]));
+        assert!(browse.as_value()["properties"].get("share").is_none());
         let download = schemars::schema_for!(DownloadInput);
-        assert_eq!(download["required"], serde_json::json!(["source"]));
-        assert_eq!(download["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            download.as_value()["required"],
+            serde_json::json!(["source"])
+        );
+        assert_eq!(
+            download.as_value()["properties"].as_object().unwrap().len(),
+            1
+        );
 
         for json in [
             r#"{"share":"sutton","source":"build/a.iso","expected_bytes":42}"#,
