@@ -7,6 +7,13 @@ when supplying all inputs up front. The
 it is not a launch target. OEM downloads require approved vault egress and
 provisioned configs; neither is supplied by the lab configuration.
 
+## Download an OEM build
+
+`run image-download` lists build directories under a preset or custom share
+path. Query `candidates` and Signal `select-image` to copy the entire selected
+directory. For automation, `run image-download --workflow direct` takes a full
+`remote:path`. See [download commands and presets](temporal/cachy/README.md#image-downloads).
+
 ## Flash a fixture image
 
 The flash worker simulates USB writes. As the workflow owner:
