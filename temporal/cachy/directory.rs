@@ -28,7 +28,7 @@ impl Source {
             ),
             Self::OemA => Some("oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04a"),
             Self::OemB => Some("oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04b"),
-            Self::Custom(root) => directory(root),
+            Self::Custom(root) => normalize(root),
         }
     }
 }
@@ -77,7 +77,7 @@ pub struct Receipt {
     pub bytes: u64,
 }
 
-pub fn directory(source: &str) -> Option<&str> {
+pub fn normalize(source: &str) -> Option<&str> {
     let source = source.strip_suffix('/').unwrap_or(source);
     let (remote, path) = source.split_once(':')?;
     (matches!(remote, SUTTON | LYONCORE) && path.len() <= 384 && path.split('/').all(component))
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn test_source_is_a_directory_on_an_approved_named_remote() {
         assert_eq!(
-            directory("oem-share.sutton:other/build 42/"),
+            normalize("oem-share.sutton:other/build 42/"),
             Some("oem-share.sutton:other/build 42")
         );
         for source in [
@@ -161,7 +161,7 @@ mod tests {
             "oem-share.sutton:a\nb",
             "oem-share.sutton:a\\b",
         ] {
-            assert_eq!(directory(source), None, "{source:?}");
+            assert_eq!(normalize(source), None, "{source:?}");
         }
     }
 

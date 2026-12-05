@@ -8,7 +8,7 @@ use boreal_sdk::{
     worker,
 };
 use cachy::{
-    build::{self, DownloadBuild, ListBuilds},
+    directory::{self, DownloadBuild, ListBuilds},
     image::{self, Browse, Candidate, Download, DownloadImage, ListImages, Receipt, Share},
 };
 use rclone::{Entry, Rclone};
@@ -33,8 +33,8 @@ impl Vault {
     async fn list_builds(
         self: Arc<Self>,
         ctx: ActivityContext,
-        input: build::Browse,
-    ) -> Result<Vec<build::Candidate>, ActivityError> {
+        input: directory::Browse,
+    ) -> Result<Vec<directory::Candidate>, ActivityError> {
         let root = input
             .source
             .root()
@@ -52,9 +52,9 @@ impl Vault {
     async fn download_build(
         self: Arc<Self>,
         ctx: ActivityContext,
-        input: build::Download,
-    ) -> Result<build::Receipt, ActivityError> {
-        let source = build::directory(&input.source)
+        input: directory::Download,
+    ) -> Result<directory::Receipt, ActivityError> {
+        let source = directory::normalize(&input.source)
             .ok_or_else(|| failure("invalid OEM build directory"))?;
         let run_id = ctx
             .info()
@@ -98,7 +98,7 @@ impl Vault {
         let directory_ref = stage
             .publish_directory(run_id)
             .map_err(|_| failure("could not publish downloaded build"))?;
-        Ok(build::Receipt {
+        Ok(directory::Receipt {
             directory_ref,
             source: source.to_owned(),
             bytes: size.bytes,
@@ -117,7 +117,7 @@ impl Vault {
 fn build_candidates(
     root: &str,
     mut directories: Vec<String>,
-) -> Result<Vec<build::Candidate>, ActivityError> {
+) -> Result<Vec<directory::Candidate>, ActivityError> {
     if directories.len() > image::MAX_CANDIDATES {
         return Err(failure(
             "too many build candidates; select a narrower directory",
@@ -132,10 +132,10 @@ fn build_candidates(
         .enumerate()
         .map(|(index, name)| {
             let source = under(root, &name);
-            if !build::component(&name) || build::directory(&source).is_none() {
+            if !directory::component(&name) || directory::normalize(&source).is_none() {
                 return Err(failure("share returned an invalid build directory"));
             }
-            Ok(build::Candidate {
+            Ok(directory::Candidate {
                 id: (index + 1) as u32,
                 source,
             })
