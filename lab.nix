@@ -55,6 +55,8 @@ in
         vault = {
           package = packages.cachy-vault.cachy-vault;
           grants.image-download = [
+            "cachy-list-builds"
+            "cachy-download-build"
             "cachy-list-images"
             "cachy-download-image"
           ];
