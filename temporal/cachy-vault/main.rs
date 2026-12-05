@@ -7,7 +7,10 @@ use boreal_sdk::{
     secret::{SecretBytes, StagedSecretFile},
     worker,
 };
-use cachy::image::{self, Browse, Candidate, Download, DownloadImage, ListImages, Receipt, Share};
+use cachy::{
+    build::{self, DownloadBuild, ListBuilds},
+    image::{self, Browse, Candidate, Download, DownloadImage, ListImages, Receipt, Share},
+};
 use rclone::{Entry, Rclone};
 use temporalio_macros::activities;
 use temporalio_sdk::{
@@ -16,6 +19,8 @@ use temporalio_sdk::{
     runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder},
 };
 
+const MAX_BUILD_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
 struct Vault {
     bin: PathBuf,
     runtime: PathBuf,
@@ -23,12 +28,119 @@ struct Vault {
 }
 
 impl Vault {
+    #[activity(definition = ListBuilds)]
+    #[allow(dead_code)]
+    async fn list_builds(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: build::Browse,
+    ) -> Result<Vec<build::Candidate>, ActivityError> {
+        let root = input
+            .source
+            .root()
+            .ok_or_else(|| failure("invalid OEM browse root"))?;
+        let config = self.stage_config()?;
+        let directories = Rclone::new(&self.bin, config.path())
+            .list_directories(root, cancel_with_heartbeat(&ctx))
+            .await
+            .map_err(rclone_failure)?;
+        build_candidates(root, directories)
+    }
+
+    #[activity(definition = DownloadBuild)]
+    #[allow(dead_code)]
+    async fn download_build(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: build::Download,
+    ) -> Result<build::Receipt, ActivityError> {
+        let source = build::directory(&input.source)
+            .ok_or_else(|| failure("invalid OEM build directory"))?;
+        let run_id = ctx
+            .info()
+            .workflow_run_id
+            .as_deref()
+            .ok_or_else(|| failure("download requires a workflow run"))?;
+        let config = self.stage_config()?;
+        let rclone = Rclone::new(&self.bin, config.path());
+        let entry = rclone
+            .stat(source, cancel_with_heartbeat(&ctx))
+            .await
+            .map_err(rclone_failure)?;
+        if !entry.is_dir {
+            return Err(failure("source is not a build directory"));
+        }
+        let size = rclone
+            .size(source, cancel_with_heartbeat(&ctx))
+            .await
+            .map_err(rclone_failure)?;
+        if size.count == 0 || size.sizeless != 0 || size.bytes > MAX_BUILD_BYTES {
+            return Err(failure(
+                "build must contain files of known size totaling at most 32 GiB",
+            ));
+        }
+
+        let stage = spool::Stage::new(&self.spool)
+            .map_err(|_| failure("could not stage build in private spool"))?;
+        let target = stage
+            .create_directory()
+            .map_err(|_| failure("could not create build staging directory"))?;
+        rclone
+            .copy_directory(source, &target, size.bytes, cancel_with_heartbeat(&ctx))
+            .await
+            .map_err(rclone_failure)?;
+        stage
+            .verify_directory(size.count, size.bytes)
+            .map_err(|_| failure("downloaded build does not match its file count and size"))?;
+        if ctx.is_cancelled() {
+            return Err(ActivityError::cancelled());
+        }
+        let directory_ref = stage
+            .publish_directory(run_id)
+            .map_err(|_| failure("could not publish downloaded build"))?;
+        Ok(build::Receipt {
+            directory_ref,
+            source: source.to_owned(),
+            bytes: size.bytes,
+        })
+    }
+
+    // These activity names and payloads remain registered for existing ISO runs.
     fn stage_config(&self) -> Result<StagedSecretFile, ActivityError> {
         SecretBytes::read("oem-share-rclone.conf")
             .map_err(|_| failure("could not read OEM share configuration"))?
             .stage_file(&self.runtime)
             .map_err(|_| failure("could not stage OEM share configuration"))
     }
+}
+
+fn build_candidates(
+    root: &str,
+    mut directories: Vec<String>,
+) -> Result<Vec<build::Candidate>, ActivityError> {
+    if directories.len() > image::MAX_CANDIDATES {
+        return Err(failure(
+            "too many build candidates; select a narrower directory",
+        ));
+    }
+    directories.sort_unstable();
+    if directories.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(failure("share returned duplicate build directories"));
+    }
+    directories
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let source = under(root, &name);
+            if !build::component(&name) || build::directory(&source).is_none() {
+                return Err(failure("share returned an invalid build directory"));
+            }
+            Ok(build::Candidate {
+                id: (index + 1) as u32,
+                source,
+            })
+        })
+        .collect()
 }
 
 #[activities]
@@ -241,6 +353,7 @@ fn rclone_failure(error: rclone::Error) -> ActivityError {
         rclone::Error::OutputLimit => failure("OEM share response exceeded the size limit"),
         rclone::Error::Command => failure("rclone failed on the configured OEM share"),
         rclone::Error::InvalidJson => failure("rclone returned invalid metadata"),
+        rclone::Error::InvalidListing => failure("rclone returned an invalid directory listing"),
     }
 }
 
@@ -278,6 +391,31 @@ async fn main() -> worker::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_candidates_are_sorted_immediate_and_unique() {
+        let root = "oem-share.sutton:releases/builds";
+        let entries = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let builds = build_candidates(root, entries(&["z", "a build"])).unwrap();
+        assert_eq!(
+            (builds[0].id, builds[0].source.as_str()),
+            (1, "oem-share.sutton:releases/builds/a build")
+        );
+        assert_eq!(
+            (builds[1].id, builds[1].source.as_str()),
+            (2, "oem-share.sutton:releases/builds/z")
+        );
+        for names in [&["same", "same"][..], &["../escape"], &["nested/build"]] {
+            assert!(build_candidates(root, entries(names)).is_err());
+        }
+        assert!(
+            build_candidates(
+                root,
+                (0..=image::MAX_CANDIDATES).map(|i| i.to_string()).collect()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn test_latest_resolves_to_a_sibling() {

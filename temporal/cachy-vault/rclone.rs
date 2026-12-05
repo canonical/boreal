@@ -27,6 +27,7 @@ pub enum Error {
     OutputLimit,
     Command,
     InvalidJson,
+    InvalidListing,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +36,14 @@ pub struct Entry {
     pub path: String,
     pub size: i64,
     pub is_dir: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct Size {
+    pub count: u64,
+    pub bytes: u64,
+    #[serde(default)]
+    pub sizeless: u64,
 }
 
 pub struct Rclone<'a> {
@@ -59,6 +68,37 @@ impl<'a> Rclone<'a> {
 
     pub fn new(bin: &'a Path, config: &'a Path) -> Self {
         Self { bin, config }
+    }
+
+    pub async fn list_directories(
+        &self,
+        remote: &str,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Vec<String>, Error> {
+        let output = self
+            .run(
+                ["lsd", "--", remote],
+                MAX_LIST_BYTES,
+                METADATA_TIMEOUT,
+                stop,
+            )
+            .await?;
+        let text = std::str::from_utf8(&output).map_err(|_| Error::InvalidListing)?;
+        text.lines()
+            .map(|line| directory_name(line).map(str::to_owned))
+            .collect()
+    }
+
+    pub async fn size(&self, remote: &str, stop: impl Future<Output = ()>) -> Result<Size, Error> {
+        let output = self
+            .run(
+                ["size", "--json", "--", remote],
+                4096,
+                METADATA_TIMEOUT,
+                stop,
+            )
+            .await?;
+        serde_json::from_slice(&output).map_err(|_| Error::InvalidJson)
     }
 
     pub async fn list(
@@ -129,17 +169,45 @@ impl<'a> Rclone<'a> {
         max_bytes: u64,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
+        self.copy("copyto", &[], remote, target, max_bytes, stop)
+            .await
+    }
+
+    pub async fn copy_directory(
+        &self,
+        remote: &str,
+        target: &Path,
+        max_bytes: u64,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
+        self.copy(
+            "copy",
+            &["--create-empty-src-dirs"],
+            remote,
+            target,
+            max_bytes,
+            stop,
+        )
+        .await
+    }
+
+    async fn copy(
+        &self,
+        verb: &str,
+        flags: &[&str],
+        remote: &str,
+        target: &Path,
+        max_bytes: u64,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
         let max_bytes = format!("{}B", max_bytes + 1);
         self.run(
-            [
-                OsStr::new("copyto"),
-                OsStr::new("--disable-http2"),
-                OsStr::new("--max-transfer"),
-                OsStr::new(&max_bytes),
-                OsStr::new("--"),
-                OsStr::new(remote),
-                target.as_os_str(),
-            ],
+            [verb, "--disable-http2", "--max-transfer", &max_bytes]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["--", remote])
+                .map(OsStr::new)
+                .chain([target.as_os_str()]),
             0,
             TRANSFER_TIMEOUT,
             stop,
@@ -181,6 +249,21 @@ impl<'a> Rclone<'a> {
     }
 }
 
+fn directory_name(line: &str) -> Result<&str, Error> {
+    let mut rest = line;
+    let [size, _, _, count] = [(); 4].map(|()| {
+        let value = rest.trim_start_matches([' ', '\t']);
+        let end = value.find([' ', '\t']).unwrap_or(value.len());
+        rest = &value[end..];
+        &value[..end]
+    });
+    let name = rest.trim_start_matches([' ', '\t']);
+    if size.parse::<i64>().is_err() || count.parse::<i64>().is_err() || name.is_empty() {
+        return Err(Error::InvalidListing);
+    }
+    Ok(name)
+}
+
 async fn read_output(child: &mut Child, limit: usize) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
     let stdout = child.stdout.take().ok_or(Error::Command)?;
@@ -196,4 +279,32 @@ async fn read_output(child: &mut Child, limit: usize) -> Result<Vec<u8>, Error> 
         return Err(Error::Command);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lsd_preserves_full_name_after_metadata() {
+        assert_eq!(
+            directory_name("   -1 2000-01-01 00:00:00        -1 20261127-1458").unwrap(),
+            "20261127-1458"
+        );
+        assert_eq!(
+            directory_name("  512 2026-11-27 14:58:02    3 build with spaces").unwrap(),
+            "build with spaces"
+        );
+        for invalid in [
+            "",
+            "bad row",
+            "-1 2000-01-01 00:00:00 -1",
+            "oops 2000-01-01 00:00:00 2 a",
+        ] {
+            assert!(matches!(
+                directory_name(invalid),
+                Err(Error::InvalidListing)
+            ));
+        }
+    }
 }
