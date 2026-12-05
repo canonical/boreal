@@ -257,7 +257,8 @@ fn directory_name(line: &str) -> Result<&str, Error> {
         rest = &value[end..];
         &value[..end]
     });
-    let name = rest.trim_start_matches([' ', '\t']);
+    // lsd puts one separator after the count. Preserve any whitespace in the name.
+    let name = rest.strip_prefix(' ').ok_or(Error::InvalidListing)?;
     if size.parse::<i64>().is_err() || count.parse::<i64>().is_err() || name.is_empty() {
         return Err(Error::InvalidListing);
     }
@@ -294,6 +295,10 @@ mod tests {
         assert_eq!(
             directory_name("  512 2026-11-27 14:58:02    3 build with spaces").unwrap(),
             "build with spaces"
+        );
+        assert_eq!(
+            directory_name("  512 2026-11-27 14:58:02    3  leading").unwrap(),
+            " leading"
         );
         for invalid in [
             "",
