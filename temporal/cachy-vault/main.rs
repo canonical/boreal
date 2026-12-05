@@ -28,6 +28,16 @@ struct Vault {
 }
 
 impl Vault {
+    fn stage_config(&self) -> Result<StagedSecretFile, ActivityError> {
+        SecretBytes::read("oem-share-rclone.conf")
+            .map_err(|_| failure("could not read OEM share configuration"))?
+            .stage_file(&self.runtime)
+            .map_err(|_| failure("could not stage OEM share configuration"))
+    }
+}
+
+#[activities]
+impl Vault {
     #[activity(definition = ListBuilds)]
     #[allow(dead_code)]
     async fn list_builds(
@@ -106,45 +116,6 @@ impl Vault {
     }
 
     // These activity names and payloads remain registered for existing ISO runs.
-    fn stage_config(&self) -> Result<StagedSecretFile, ActivityError> {
-        SecretBytes::read("oem-share-rclone.conf")
-            .map_err(|_| failure("could not read OEM share configuration"))?
-            .stage_file(&self.runtime)
-            .map_err(|_| failure("could not stage OEM share configuration"))
-    }
-}
-
-fn build_candidates(
-    root: &str,
-    mut directories: Vec<String>,
-) -> Result<Vec<directory::Candidate>, ActivityError> {
-    if directories.len() > image::MAX_CANDIDATES {
-        return Err(failure(
-            "too many build candidates; select a narrower directory",
-        ));
-    }
-    directories.sort_unstable();
-    if directories.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(failure("share returned duplicate build directories"));
-    }
-    directories
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| {
-            let source = under(root, &name);
-            if !directory::component(&name) || directory::normalize(&source).is_none() {
-                return Err(failure("share returned an invalid build directory"));
-            }
-            Ok(directory::Candidate {
-                id: (index + 1) as u32,
-                source,
-            })
-        })
-        .collect()
-}
-
-#[activities]
-impl Vault {
     #[activity(definition = ListImages)]
     #[allow(dead_code)] // The workflow uses the shared definition.
     async fn list(
@@ -226,6 +197,35 @@ impl Vault {
             bytes: candidate.bytes,
         })
     }
+}
+
+fn build_candidates(
+    root: &str,
+    mut directories: Vec<String>,
+) -> Result<Vec<directory::Candidate>, ActivityError> {
+    if directories.len() > image::MAX_CANDIDATES {
+        return Err(failure(
+            "too many build candidates; select a narrower directory",
+        ));
+    }
+    directories.sort_unstable();
+    if directories.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(failure("share returned duplicate build directories"));
+    }
+    directories
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let source = under(root, &name);
+            if !directory::component(&name) || directory::normalize(&source).is_none() {
+                return Err(failure("share returned an invalid build directory"));
+            }
+            Ok(directory::Candidate {
+                id: (index + 1) as u32,
+                source,
+            })
+        })
+        .collect()
 }
 
 async fn discover(
