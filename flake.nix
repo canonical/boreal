@@ -62,9 +62,10 @@
           }
         )
         // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-          vm = let
-            inherit (self.nixosConfigurations.vm.config.system) build;
-          in
+          vm =
+            let
+              inherit (self.nixosConfigurations.vm.config.system) build;
+            in
             build.vm // { tmux = build.vmTmux; };
         }
       );
@@ -104,7 +105,10 @@
           boreal.lib.mkLabCheck {
             inherit pkgs;
             specialArgs = { inherit self; };
-            modules = [ ./lab.nix ];
+            modules = [
+              ./lab.nix
+              ./tests/shared-workers.nix
+            ];
           };
       });
 

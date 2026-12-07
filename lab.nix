@@ -47,9 +47,13 @@ in
         workers = {
           image-download = {
             package = packages.image-download.image-download;
+            executionNamespaces = members;
             stateDirectory.enable = true;
           };
-          image-flash.package = packages.image-flash.image-flash;
+          image-flash = {
+            package = packages.image-flash.image-flash;
+            executionNamespaces = members;
+          };
         };
 
         vault = {
