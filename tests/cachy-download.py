@@ -64,7 +64,8 @@ def run_fixture(root, packaged_vault, delegated, legacy_worker):
     populate(root / "lyoncore" / BOOTSTRAP / "20261126-1000", {"a.iso": b"bootstrap fixture"})
     populate(root / "lyoncore/custom/build with spaces", {"a.iso": b"custom fixture"})
     populate(root / "sutton/tests", {"cancel-build/hold.iso": b"fixture to interrupt",
-                                     "partial-build/hold.iso": b"fixture for size mismatch"})
+                                     "partial-build/hold.iso": b"fixture for size mismatch",
+                                     "invalid-name/build /a.iso": b"fixture with trailing space"})
     populate(root / "sutton/releases/resolute/legacy", {"a.iso": b"legacy fixture"})
 
     with socket.socket() as sock:
@@ -83,15 +84,22 @@ def run_fixture(root, packaged_vault, delegated, legacy_worker):
         vault_path.mkdir()
         wrapper = vault_path / "rclone"
         wrapper.write_text(f"""#!{tools['sh']}
-copy= action=
+copy= list= action=
 for arg do
     case "$arg" in
         copy) copy=yes ;;
+        lsd) list=yes ;;
         {SUTTON}:tests/cancel-build) action=cancel ;;
         {SUTTON}:tests/partial-build) action=partial ;;
+        {SUTTON}:tests/unreachable) action=unreachable ;;
     esac
     target=$arg
 done
+if [ "$list:$action" = yes:unreachable ]; then
+    printf 'CACHY_TEST_PRIVATE: dial tcp: network is unreachable\\n' >&2
+    printf '%131072s' '' >&2
+    exit 1
+fi
 case "$copy:$action" in
     yes:cancel)
         printf partial > "$target/hold.iso"
@@ -261,7 +269,20 @@ exec {shlex.quote(tools['rclone'])} "$@"
                 err = cli("workflow", "result", "--workflow-id", job, check=False)
                 assert err.returncode != 0 and expected in err.stdout + err.stderr, err
 
+            workflow("image-download", "bad-name", source={"custom": f"{SUTTON}:tests/invalid-name"})
+            err = cli("workflow", "result", "--workflow-id", "bad-name", check=False)
+            assert err.returncode != 0 and "leading or trailing whitespace" in err.stdout + err.stderr, err
+
             if packaged_vault is None:
+                workflow("image-download", "unreachable", source={"custom": f"{SUTTON}:tests/unreachable"})
+                err = cli("workflow", "result", "--workflow-id", "unreachable", check=False)
+                output_text = err.stdout + err.stderr
+                assert err.returncode != 0, err
+                hint = "rclone lsd (list build directories): exit status: 1; possible network connection failure"
+                assert hint in output_text and "CACHY_TEST_PRIVATE" not in output_text, err
+                vault_log = (root / "vault.log").read_text()
+                assert hint in vault_log and "CACHY_TEST_PRIVATE" not in vault_log
+
                 workflow("image-download-direct", "partial", source=f"{SUTTON}:tests/partial-build")
                 err = cli("workflow", "result", "--workflow-id", "partial", check=False)
                 assert err.returncode != 0 and "does not match its file count and size" in err.stdout + err.stderr, err

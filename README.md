@@ -33,6 +33,7 @@ preset or custom share path, then select a directory to copy. Pass
 [download commands and presets](temporal/cachy/README.md#image-downloads) for
 examples. Live OEM downloads require
 [vault setup](temporal/cachy/README.md#vault-deployment-prerequisites).
+If a run doesn't progress, see [download troubleshooting](temporal/cachy/README.md#troubleshoot-a-download).
 
 ## Flash a fixture image
 

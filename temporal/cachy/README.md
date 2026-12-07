@@ -60,6 +60,45 @@ not the contents of a mutable directory. No archive or Mattermost notification
 is produced. Existing ISO histories keep their original payloads, activities,
 and `cachy-local:<run-id>` receipts.
 
+## Troubleshoot a download
+
+`started` acknowledges submission, not a successful listing or copy. If two
+submissions print the same run ID, inspect that run rather than starting it
+again. In your own Boreal SSH session, use the workflow ID:
+
+```text
+status choose-build
+send-message query choose-build candidates
+view choose-build
+result choose-build
+```
+
+- `waiting`: discovery succeeded. Signal `select-image` with an ID from this
+  run's candidates to start the copy. A run with no selection expires.
+- `discovering`: use `view` to see whether the worker is checking its cache or
+  waiting for `cachy-list-builds` on the vault. If history only shows the
+  activity being scheduled, check the vault journal for an `rclone` start.
+- Failed: `result` shows the failure chain. An error about leading or trailing
+  whitespace means the share returned an unsupported directory name. `lsd`
+  preserves those spaces; they are not stripped from the remote path.
+
+If `rclone` works on your workstation but listing fails in the VM, check the
+vault's network namespace, not the SSH session's network. `secrets list` only
+confirms that the secret file exists. The Beijing VM and host do not configure
+vault egress by default. From the VM or deployment host's privileged console,
+an operator can inspect the vault's routes and service journal:
+
+```sh
+ip -n boreal-worker-sutton-vault route show
+journalctl -u boreal-worker-sutton-vault -b --no-pager
+```
+
+The vault journal identifies each `rclone` operation by workflow run ID and
+elapsed time. Failures report the stage, process exit status when available,
+and a fixed hint when recognized (for example, DNS or possible credential
+failure). It does not print the command arguments, config, or raw `rclone`
+stderr. For the `ask` workflow, the copy runs in a child with its own run ID.
+
 ## Vault deployment prerequisites
 
 [`lab.nix`](../../lab.nix) registers the workers and Cachy vault under `sutton`

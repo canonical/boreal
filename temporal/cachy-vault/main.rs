@@ -34,6 +34,14 @@ impl Vault {
             .stage_file(&self.runtime)
             .map_err(|_| failure("could not stage OEM share configuration"))
     }
+
+    fn rclone<'a>(&'a self, config: &'a StagedSecretFile, ctx: &'a ActivityContext) -> Rclone<'a> {
+        Rclone::new(
+            &self.bin,
+            config.path(),
+            ctx.info().workflow_run_id.as_deref(),
+        )
+    }
 }
 
 #[activities]
@@ -50,7 +58,8 @@ impl Vault {
             .root()
             .ok_or_else(|| failure("invalid OEM browse root"))?;
         let config = self.stage_config()?;
-        let directories = Rclone::new(&self.bin, config.path())
+        let directories = self
+            .rclone(&config, &ctx)
             .list_directories(root, cancel_with_heartbeat(&ctx))
             .await
             .map_err(rclone_failure)?;
@@ -72,7 +81,7 @@ impl Vault {
             .as_deref()
             .ok_or_else(|| failure("download requires a workflow run"))?;
         let config = self.stage_config()?;
-        let rclone = Rclone::new(&self.bin, config.path());
+        let rclone = self.rclone(&config, &ctx);
         let entry = rclone
             .stat(source, cancel_with_heartbeat(&ctx))
             .await
@@ -126,7 +135,7 @@ impl Vault {
         let directory =
             image::directory(&input.directory).ok_or_else(|| failure("invalid image directory"))?;
         let config = self.stage_config()?;
-        let rclone = Rclone::new(&self.bin, config.path());
+        let rclone = self.rclone(&config, &ctx);
         discover(&rclone, &ctx, input.share, directory).await
     }
 
@@ -147,7 +156,7 @@ impl Vault {
             .ok_or_else(|| failure("download requires a workflow run"))?;
         let source = image::directory(&input.source).expect("validated source");
         let config = self.stage_config()?;
-        let rclone = Rclone::new(&self.bin, config.path());
+        let rclone = self.rclone(&config, &ctx);
         let candidate = if image::is_iso(source) {
             let entry = rclone
                 .stat(&remote(input.share, source), cancel_with_heartbeat(&ctx))
@@ -216,6 +225,11 @@ fn build_candidates(
         .into_iter()
         .enumerate()
         .map(|(index, name)| {
+            if name.trim() != name {
+                return Err(failure(
+                    "OEM share returned a build directory name with leading or trailing whitespace",
+                ));
+            }
             let source = under(root, &name);
             if !directory::component(&name) || directory::normalize(&source).is_none() {
                 return Err(failure("share returned an invalid build directory"));
@@ -347,13 +361,10 @@ fn failure(message: &'static str) -> ActivityError {
 }
 
 fn rclone_failure(error: rclone::Error) -> ActivityError {
-    match error {
-        rclone::Error::Cancelled => ActivityError::cancelled(),
-        rclone::Error::Timeout => failure("OEM share operation timed out"),
-        rclone::Error::OutputLimit => failure("OEM share response exceeded the size limit"),
-        rclone::Error::Command => failure("rclone failed on the configured OEM share"),
-        rclone::Error::InvalidJson => failure("rclone returned invalid metadata"),
-        rclone::Error::InvalidListing => failure("rclone returned an invalid directory listing"),
+    if error.is_cancelled() {
+        ActivityError::cancelled()
+    } else {
+        io::Error::other(error.to_string()).into()
     }
 }
 
