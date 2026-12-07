@@ -10,11 +10,13 @@ let
   check =
     keys: keyFiles: expected:
     let
-      lab = import ../lab.nix {
+      lab = import ../keys.nix { suttonMembers = [ "pseudoc" ]; } {
         inherit lib;
-        self = { };
-        pkgs = { };
-        config.users.users.pseudoc.openssh.authorizedKeys = { inherit keys keyFiles; };
+        config.boreal.users.pseudoc = { inherit keys; };
+        config.users.users.pseudoc.openssh.authorizedKeys = {
+          keys = keys ++ [ "vm-developer-only" ];
+          inherit keyFiles;
+        };
       };
     in
     lab.boreal.admin.keys == expected && lab.boreal.users.sutton.keys == expected;

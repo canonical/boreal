@@ -86,14 +86,7 @@
           specialArgs = { inherit self; };
           modules = [
             ./lab.nix
-            {
-              boreal.role = "central";
-              boreal.vm = {
-                systemName = "beijing";
-                hostName = "beijing-vm";
-                diskImage = "./beijing-vm.qcow2";
-              };
-            }
+            ./hosts/beijing-vm.nix
           ];
         };
 
@@ -102,6 +95,9 @@
       checks = forAllSystems (pkgs: {
         lab =
           assert import ./tests/authorized-keys.nix { inherit (pkgs) lib; };
+          assert
+            pkgs.stdenv.hostPlatform.system != "x86_64-linux"
+            || import ./tests/vm-root-ssh.nix { inherit (self.nixosConfigurations) vm chopstick; };
           boreal.lib.mkLabCheck {
             inherit pkgs;
             specialArgs = { inherit self; };

@@ -18,12 +18,13 @@ download uses `sutton`'s vault. Use the workflow ID without `/sutton` in
 exposes credentials. Email, GitHub issue filing, and Jira are examples of the
 intended personal-worker model, not features configured in this lab today.
 
-[The lab configuration](lab.nix) registers `image-download` and `image-flash`
-under `sutton` for both `chopstick` and the Beijing VM. Today, `pseudoc` can
-launch both workers. To onboard a member, add their individual account. For
-each shared worker they'll use, grant `write` permission and include the
-account in `executionNamespaces`. The current config also lets `pseudoc` sign
-in as `sutton`; use your individual account for routine work.
+[The lab configuration](lab.nix) shares [account and key settings](keys.nix)
+and [worker settings](workers.nix) between `chopstick` and the Beijing VM.
+Today, `pseudoc` can launch both shared workers. To onboard a member, add
+their individual account in `keys.nix` and add them to `suttonMembers` in
+`lab.nix`. That grants access to the shared workers, not admin access. The
+current config also lets `pseudoc` sign in as `sutton`; use your individual
+account for routine work.
 
 ## Download an OEM build
 
@@ -81,3 +82,23 @@ nix run --override-input boreal "$framework" --no-write-lock-file .#vm
 
 In another terminal, connect with `ssh -p 2222 pseudoc@127.0.0.1` and follow the
 [fixture flash example](#flash-a-fixture-image). No OEM credentials are needed.
+
+### Debug the VM as root
+
+Only the disposable VM allows root SSH. Use a designated lab admin key from
+`keys.nix` or a key explicitly added to `boreal.vm.adminKeys`:
+
+```sh
+ssh -p 2222 root@127.0.0.1
+```
+
+With `.#vm.tmux` you can also use `vm-ssh root` from the host `shell` window.
+The VM forwards SSH through host loopback. Root authentication is public-key
+only: `boreal.vm.devAuthorizedKeys` grants access to the lab users and the
+restricted `admin` shell, not root. Root keys grant unrestricted access to
+the guest. `chopstick` still rejects root SSH.
+
+If an existing VM used the old `root` / `root` console password, removing it
+from Nix does not erase it from the disk. After confirming root key login,
+run `passwd -l root` in the guest and verify a fresh root SSH session before
+closing the first one.
