@@ -29,6 +29,6 @@ pkgs.runCommand "boreal-vm-tmux-check"
     ];
   }
   ''
-    python3 ${./vm-tmux.py} ${pkgs.lib.getExe launcher}
+    python3 ${./vm-tmux.py} ${pkgs.lib.getExe launcher} ${pkgs.lib.getExe pkgs.zsh}
     touch "$out"
   ''

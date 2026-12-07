@@ -17,10 +17,16 @@ launch_id=${launch_id%% *}
 cwd=${PWD//#/##} # tmux expands formats in -c.
 vm_args=(-c "$cwd" -e "NIX_DISK_IMAGE=$disk" "$coreutils/env" -- "$vm_runner" "$@")
 
-# tmux treats a trailing semicolon in an argument as a command separator.
 if ! "${tmux[@]}" has-session -t "$target" 2>/dev/null; then
-  if ! "${tmux[@]}" -f /dev/null new-session -d -s "$session" -n shell -c "${cwd/%;/\\;}" \
-    -e "BOREAL_VM_LAUNCH_ID=$launch_id" "$bash_bin" --rcfile "$shell_rc" -i \; \
+  host_shell=${SHELL:-$bash_bin}
+  if [[ $host_shell != /* || ! -f $host_shell || ! -x $host_shell ]]; then
+    host_shell=$bash_bin
+  fi
+  shell_args=(-c "$cwd" -e "BOREAL_VM_LAUNCH_ID=$launch_id"
+    "$coreutils/env" -- "SHELL=$host_shell" "PATH=$vm_ssh_bin:$PATH" "$host_shell" -i)
+
+  # tmux treats a trailing semicolon in an argument as a command separator.
+  if ! "${tmux[@]}" -f /dev/null new-session -d -s "$session" -n shell "${shell_args[@]/%;/\\;}" \; \
     set-option -g remain-on-exit failed \; \
     set-option -w -t "$target:shell" remain-on-exit off \; \
     new-window -d -t "$target:" -n vm "${vm_args[@]/%;/\\;}"; then

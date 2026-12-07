@@ -54,9 +54,11 @@ packages.x86_64-linux.vm =
   build.vm // { tmux = build.vmTmux; };
 ```
 
-The launcher opens the `shell` window first, with `vm-ssh` on `PATH`. Switch to
-the `vm` window with `Ctrl-b n` to watch the boot console. After guest SSH
-starts, use your configured developer key (for example, through `ssh-agent`):
+The launcher opens the `shell` window first. It starts your `$SHELL` as an
+interactive shell with its usual startup files and puts `vm-ssh` on `PATH` before
+startup. If `$SHELL` is unset or doesn't point to an executable, it uses Bash.
+Switch to the `vm` window with `Ctrl-b n` to watch the boot console. After guest
+SSH starts, use your configured developer key (for example, through `ssh-agent`):
 
 ```sh
 vm-ssh alice

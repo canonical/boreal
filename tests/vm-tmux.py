@@ -24,10 +24,14 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     home = root / "home"
     home.mkdir()
+    (home / ".zshrc").write_text("[[ -n $ZSH_VERSION ]] && command -v vm-ssh > \"$fixture/shell-ready\"\n")
     (home / ".bashrc").write_text("export TEST_BASHRC=loaded\n")
     work = root / "work #{session_name};"
     work.mkdir()
-    env = os.environ | {"TMUX_TMPDIR": tmp, "HOME": str(home), "fixture": tmp}
+    env = os.environ | {
+        "TMUX_TMPDIR": tmp, "HOME": str(home), "fixture": tmp,
+        "SHELL": sys.argv[2], "ZDOTDIR": str(home),
+    }
     env.pop("TMUX", None)
     launcher = [sys.argv[1], "-qemu-option", "with spaces;", "literal"]
 
@@ -74,7 +78,6 @@ with tempfile.TemporaryDirectory() as tmp:
         assert conflict.returncode == 1 and "SSH port 2233" in conflict.stderr, conflict
 
         ready = root / "shell-ready"
-        send("shell", '[[ $TEST_BASHRC == loaded ]] && command -v vm-ssh > "$fixture/shell-ready"')
         wait_for(lambda: ready.exists() and ready.read_text().strip())
         ssh_args = root / "ssh-args"
 
@@ -89,7 +92,8 @@ with tempfile.TemporaryDirectory() as tmp:
         result, args = ssh("alice")
         assert result.returncode == 0 and args == [
             "-p", "2233", "-l", "alice", "-o", "HostName=127.0.0.1", "-o",
-            "ProxyCommand=none", "-t", "127.0.0.1",
+            "ProxyCommand=none", "-o", "UserKnownHostsFile=/dev/null", "-o",
+            "StrictHostKeyChecking=accept-new", "-t", "127.0.0.1",
         ], (result, args)
         result, args = ssh("admin", "poweroff")
         assert result.returncode == 0 and args[3] == "admin", (result, args)
@@ -110,7 +114,10 @@ with tempfile.TemporaryDirectory() as tmp:
         send("shell", "exit")
         wait_for(lambda: tmux("has-session", "-t", "=lab", check=False).returncode != 0)
 
-        run(launcher, NIX_DISK_IMAGE="")
+        run(launcher, NIX_DISK_IMAGE="", SHELL=str(root / "missing-shell"))
+        ready.unlink()
+        send("shell", '[[ -n $BASH_VERSION && $TEST_BASHRC == loaded ]] && command -v vm-ssh > "$fixture/shell-ready"')
+        wait_for(lambda: ready.exists() and ready.read_text().strip())
         wait_for(lambda: "ready" in tmux("capture-pane", "-pt", "lab:vm").stdout)
         assert read_args(root / "vm-args")[0] == str(work / "default.qcow2")
         send("vm", "fail")
