@@ -82,15 +82,14 @@ result choose-build
   whitespace means the share returned an unsupported directory name. `lsd`
   preserves those spaces; they are not stripped from the remote path.
 
-If `rclone` works on your workstation but listing fails in the VM, check the
-vault's network namespace, not the SSH session's network. `secrets list` only
-confirms that the secret file exists. The Beijing VM and host do not configure
-vault egress by default. From the VM or deployment host's privileged console,
-an operator can inspect the vault's routes and service journal:
+If `rclone` works on your workstation but listing fails in the lab, check the
+vault and the Boreal egress service. The vault has no direct network route;
+it reaches the OEM share through its private proxy listener. `secrets list`
+only confirms that the secret file exists. From the privileged console:
 
 ```sh
-ip -n boreal-worker-sutton-vault route show
-journalctl -u boreal-worker-sutton-vault -b --no-pager
+systemctl status boreal-egress
+journalctl -u boreal-egress -u boreal-worker-sutton-vault -b --no-pager
 ```
 
 The vault journal identifies each `rclone` operation by workflow run ID and
@@ -108,17 +107,30 @@ legacy ISO operations. The vault package supplies `rclone`. Boreal supplies
 private systemd directories for the candidate cache, staged configs, and the
 spool.
 
-The lab config supplies neither OEM egress nor credentials. Before enabling
-live downloads:
+The lab does not ship credentials. Before running live downloads:
 
-1. Configure vault egress to the approved OEM hosts.
-2. As `sutton`, provision `oem-share-rclone.conf` with `secrets set`, passing
+1. As `sutton`, provision `oem-share-rclone.conf` with `secrets set`, passing
    the config bytes on stdin. Define the `oem-share.sutton` or
-   `oem-share.lyoncore` remotes that the vault needs. Do not provision a copy
-   for each lab member. The vault stages a copy for `rclone`; OAuth and config
-   edits are not persisted.
-3. Plan spool capacity and retention. A build must contain files of known
+   `oem-share.lyoncore` remotes that the vault needs as HTTPS WebDAV remotes
+   on `oem-share.canonical.com`, for example at `/share/sutton`. Do not
+   provision a copy for each lab member or commit the config. The vault stages
+   a copy for `rclone`; OAuth and config edits are not persisted.
+2. Plan spool capacity and retention. A build must contain files of known
    size totaling at most 32 GiB; there is no total spool quota.
+
+### Configure vault egress
+
+[`workers.nix`](../../workers.nix) grants `boreal.users.sutton.vault.egress`
+exactly one destination, `oem-share.canonical.com` on TCP port 443, on both
+`chopstick` and the Beijing VM. Boreal resolves the hostname when it connects;
+there are no static IPs or lab-specific routes to maintain. `image-download`
+and `image-flash` have no egress of their own.
+
+The vault uses `BOREAL_EGRESS_PROXY` to set `HTTPS_PROXY` for `rclone` without
+inheriting the rest of its environment. `rclone` still verifies the server's
+TLS certificate. The gateway allowlists the hostname and port, not URL paths;
+the share server enforces access to each path. Redirects to other hosts are
+blocked unless separately approved and listed.
 
 ## Authenticated HTTPS remotes
 

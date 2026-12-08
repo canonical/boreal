@@ -2,10 +2,8 @@
 
 let
   sutton = config.boreal.users.sutton;
-  servesPseudoc =
-    name:
-    config.systemd.services."boreal-worker-sutton-${name}".environment.BOREAL_EXECUTION_NAMESPACES
-    == "pseudoc";
+  environment = name: config.systemd.services."boreal-worker-sutton-${name}".environment;
+  servesPseudoc = name: (environment name).BOREAL_EXECUTION_NAMESPACES == "pseudoc";
 in
 {
   assertions =
@@ -29,6 +27,16 @@ in
       {
         assertion = servesPseudoc "vault";
         message = "Sutton's vault must serve delegated downloads in the pseudoc namespace.";
+      }
+      {
+        assertion =
+          builtins.fromJSON config.environment.etc."boreal/egress.json".text == {
+            sutton-vault = [ "oem-share.canonical.com" ];
+          }
+          && (environment "vault") ? BOREAL_EGRESS_PROXY
+          && !(environment "image-download" ? BOREAL_EGRESS_PROXY)
+          && !(environment "image-flash" ? BOREAL_EGRESS_PROXY);
+        message = "Only Sutton's vault may use the OEM share's HTTPS egress.";
       }
     ];
 }
