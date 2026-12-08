@@ -1,6 +1,5 @@
 mod engine;
 mod ledger;
-mod netns;
 mod pg;
 mod proxy;
 mod remote;
@@ -12,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use boreal_common::catalog::Catalog;
-use boreal_common::os;
+use boreal_common::{netns, os};
 use boreal_common::wire::{
     self, BROKER_SOCKET, ErrorCode, Request, Response, UPDATER_SOCKET, UpdaterRequest,
     UpdaterResponse,

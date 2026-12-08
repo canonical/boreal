@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
-use boreal_common::os;
+use crate::os;
 
 const CLONE_NEWNET: i32 = 0x4000_0000;
 const PR_SET_DUMPABLE: i32 = 4;
@@ -34,6 +34,7 @@ pub fn enter_netns(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Bind before starting runtime threads. A restore error means the caller must exit.
 pub fn bind_tcp_in_netns(netns_path: &Path, addr: &str) -> Result<TcpListener, String> {
     let original =
         File::open("/proc/self/ns/net").map_err(|e| format!("open /proc/self/ns/net: {e}"))?;
