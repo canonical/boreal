@@ -13,9 +13,9 @@ const LYONCORE: &str = "oem-share.lyoncore";
 pub enum Source {
     Bootstrap,
     #[serde(rename = "oem-26.04a")]
-    OemA,
+    Oem2604A,
     #[serde(rename = "oem-26.04b")]
-    OemB,
+    Oem2604B,
     /// A full `remote:path` on an approved OEM share.
     Custom(String),
 }
@@ -26,8 +26,8 @@ impl Source {
             Self::Bootstrap => Some(
                 "oem-share.lyoncore:github-artifacts/oem-pc-image-builder/bootstrap-resolute-generic-hwe-26.04",
             ),
-            Self::OemA => Some("oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04a"),
-            Self::OemB => Some("oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04b"),
+            Self::Oem2604A => Some("oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04a"),
+            Self::Oem2604B => Some("oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04b"),
             Self::Custom(root) => normalize(root),
         }
     }

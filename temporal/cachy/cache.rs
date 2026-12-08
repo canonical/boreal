@@ -152,8 +152,8 @@ fn directory_name(scope: &str) -> &'static str {
     use directory::Source;
     [
         (Source::Bootstrap, "build-bootstrap.json"),
-        (Source::OemA, "build-oem-a.json"),
-        (Source::OemB, "build-oem-b.json"),
+        (Source::Oem2604A, "build-oem-a.json"),
+        (Source::Oem2604B, "build-oem-b.json"),
     ]
     .into_iter()
     .find_map(|(preset, name)| (preset.root() == Some(scope)).then_some(name))
@@ -238,7 +238,7 @@ mod tests {
         let name = directory_name(scope);
         assert_eq!(name, directory_name(other));
         assert_ne!(
-            directory_name(directory::Source::OemA.root().unwrap()),
+            directory_name(directory::Source::Oem2604A.root().unwrap()),
             name
         );
         write_snapshot(
