@@ -52,6 +52,7 @@ let
     "temporal"
     "postgres"
     "boreal-broker"
+    "boreal-egress"
     "sshd"
     "nobody"
   ];
@@ -327,6 +328,11 @@ in
                       type = types.attrsOf (types.listOf types.str);
                       description = "Worker name to exact Temporal activity type allowlist.";
                     };
+                    egress = mkOption {
+                      type = types.listOf types.str;
+                      default = [ ];
+                      description = "Hostname egress rules for the central vault namespace. An empty list disables the proxy.";
+                    };
                   };
                 }
               );
@@ -354,6 +360,12 @@ in
                         default = [ ];
                         description = "Peripheral hostnames that run one replica each.";
                       };
+                    };
+
+                    egress = mkOption {
+                      type = types.listOf types.str;
+                      default = [ ];
+                      description = "Hostname egress rules for the central worker namespace only. An empty list disables the proxy.";
                     };
 
                     artifacts = mkOption {

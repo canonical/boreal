@@ -68,6 +68,7 @@ let
   updaterStub = pkgs.writeShellScriptBin "boreal-updater" "exit 0";
   shellStub = pkgs.writeShellScriptBin "boreal-shell" "exit 0";
   brokerStub = pkgs.writeShellScriptBin "boreal-broker" "exit 0";
+  egressStub = pkgs.writeShellScriptBin "boreal-egress" "exit 0";
   adminStub = pkgs.runCommand "test-admin" { } ''
     mkdir -p "$out/bin"
     printf '#!/bin/sh\nexit 0\n' > "$out/bin/boreal-admin"
@@ -190,7 +191,7 @@ let
     src = ./vm-worker;
     cargoLock.lockFile = ./vm-worker/Cargo.lock;
   };
-  vaulted = mkHost {
+  vaultLab = {
     imports = [ sampleLabModule ];
     boreal.users.alice = {
       vault = {
@@ -204,6 +205,7 @@ let
       };
     };
   };
+  vaulted = mkHost vaultLab;
   vaultService = vaulted.systemd.services.boreal-worker-alice-vault.serviceConfig;
   vaultedWorker = vaulted.systemd.services.boreal-worker-alice-train.serviceConfig;
   defaultWorker = configured.systemd.services.boreal-worker-alice-train.serviceConfig;
@@ -214,15 +216,53 @@ let
       grants.train = [ "verify-fixture-token" ];
     };
   };
+  egressLab = {
+    imports = [ vaultLab ];
+    boreal.egressPackage = egressStub;
+    boreal.users.alice = {
+      workers.train.egress = [
+        "data.example.test"
+        "http://fixtures.example.test:8080"
+      ];
+      vault.egress = [ "ssh://git.example.test:2222" ];
+    };
+    systemd.services.boreal-worker-alice-train.environment.NO_PROXY =
+      "localhost,127.0.0.1,::1,extra.example.test";
+  };
+  egressHost = mkHost egressLab;
+  egressPolicy = egressHost.environment.etc."boreal/egress.json";
+  egressService = egressHost.systemd.services.boreal-egress;
+  egressWorkers = map (key: egressHost.systemd.services."boreal-worker-${key}") [
+    "alice-train"
+    "alice-vault"
+  ];
+  gatewayNetns = [
+    "boreal-netns-worker-alice-train.service"
+    "boreal-netns-worker-alice-vault.service"
+  ];
+  reservedEgressPort = mkHost {
+    imports = [ egressLab ];
+    boreal.temporalAddress = lib.mkForce "0.0.0.0:18080";
+  };
+  unusedEgressPort = mkHost {
+    imports = [ sampleLabModule ];
+    boreal.temporalAddress = lib.mkForce "127.0.0.1:18080";
+  };
+  egressUserCollision = mkHost {
+    boreal.enable = true;
+    boreal.users.boreal-egress = { };
+  };
 
   remoteLab = {
     boreal = {
       enable = true;
+      egressPackage = egressStub;
       users.bob = { };
       users.alice.workers = {
         train = {
           package = trainBin.train;
           placement.peripherals = [ "compute-01" ];
+          egress = [ "central-only.example.test" ];
           artifacts = "publish";
           stateDirectory.enable = true;
           executionNamespaces = [ "bob" ];
@@ -280,6 +320,11 @@ let
       clientCredentialsDirectory = "/run/pki/client";
     };
   };
+  peripheralOnlyEgress =
+    (remoteHost "compute-01" {
+      boreal.role = "peripheral";
+      boreal.users.alice.workers.daily.egress = [ "unsupported.example.test" ];
+    }).config;
   fleetCheck = self.lib.mkFleetCheck {
     inherit pkgs;
     hosts = {
@@ -645,6 +690,63 @@ assert !(defaultWorker ? StateDirectory) && !(defaultWorker ? RuntimeDirectory);
 assert vaulted.systemd.services.boreal-worker-bob-eval.serviceConfig.User == "bob";
 assert builtins.elem "boreal-netns-worker-alice-vault.service"
   vaulted.systemd.services.boreal-broker.requires;
+assert vaulted.boreal.users.alice.vault.egress == [ ];
+assert configured.boreal.users.alice.workers.train.egress == [ ];
+assert !vaulted.systemd.services ? boreal-egress;
+assert !vaulted.environment.etc ? "boreal/egress.json";
+assert !vaulted.users.users ? boreal-egress;
+assert !vaulted.systemd.services.boreal-worker-alice-vault.environment ? https_proxy;
+assert
+  builtins.fromJSON egressPolicy.text == {
+    alice-train = [
+      "data.example.test"
+      "http://fixtures.example.test:8080"
+    ];
+    alice-vault = [ "ssh://git.example.test:2222" ];
+  };
+assert egressPolicy.user == "root" && egressPolicy.group == "root" && egressPolicy.mode == "0400";
+assert egressHost.users.users.boreal-egress.isSystemUser;
+assert egressHost.users.users.boreal-egress.group == "boreal-egress";
+assert egressHost.users.users.boreal-egress.extraGroups == [ ];
+assert !egressService.serviceConfig ? User && !egressService.serviceConfig ? Group;
+assert
+  egressService.serviceConfig.ExecStart == "${egressStub}/bin/boreal-egress /etc/boreal/egress.json";
+assert !egressService.serviceConfig ? NetworkNamespacePath;
+assert egressService.serviceConfig.NoNewPrivileges;
+assert
+  egressService.serviceConfig.CapabilityBoundingSet == [
+    "CAP_SYS_ADMIN"
+    "CAP_SETUID"
+    "CAP_SETGID"
+  ];
+assert builtins.elem "AF_NETLINK" egressService.serviceConfig.RestrictAddressFamilies;
+assert egressService.requires == gatewayNetns && egressService.after == gatewayNetns;
+assert egressService.restartTriggers == [ egressPolicy.source ];
+assert builtins.all (
+  worker:
+  builtins.elem "boreal-egress.service" worker.wants
+  && builtins.elem "boreal-egress.service" worker.after
+  && !(builtins.elem "boreal-egress.service" worker.requires)
+  && builtins.all (name: worker.environment.${name} == "http://127.0.0.1:18080") [
+    "http_proxy"
+    "https_proxy"
+    "HTTP_PROXY"
+    "HTTPS_PROXY"
+  ]
+  && worker.environment.no_proxy == "localhost,127.0.0.1,::1"
+  && worker.environment.BOREAL_EGRESS_PROXY == "127.0.0.1:18080"
+  && worker.environment.TEMPORAL_ADDRESS == "127.0.0.1:7234"
+) egressWorkers;
+assert
+  egressHost.systemd.services.boreal-worker-alice-train.environment.NO_PROXY
+  == "localhost,127.0.0.1,::1,extra.example.test";
+assert
+  egressHost.systemd.services.boreal-worker-alice-vault.environment.NO_PROXY
+  == "localhost,127.0.0.1,::1";
+assert !egressHost.systemd.services.boreal-worker-alice-eval.environment ? https_proxy;
+assert assertionFailed reservedEgressPort "boreal.temporalAddress must not use port 18080";
+assert !assertionFailed unusedEgressPort "boreal.temporalAddress must not use port 18080";
+assert assertionFailed egressUserCollision "reserved service account";
 assert import ./fleet.nix { inherit lib; };
 assert fleetCheck.drvPath != "";
 assert !configured.environment.etc ? "boreal/remote-workers.json";
@@ -662,6 +764,10 @@ assert
   == "/etc/boreal/remote-workers.json";
 assert !peripheral.config.services.temporal.enable && !peripheral.config.services.postgresql.enable;
 assert !peripheralServices ? boreal-broker && !peripheralServices ? boreal-schedule-alice-daily;
+assert
+  centralServices.boreal-worker-alice-train.environment.https_proxy == "http://127.0.0.1:18080";
+assert !peripheralServices ? boreal-egress && !remoteWorker.environment ? https_proxy;
+assert assertionFailed peripheralOnlyEgress "alice-daily: egress requires a central placement";
 assert !peripheral.config.users.users ? admin && peripheral.config.users.users.alice.isSystemUser;
 assert peripheralServices ? boreal-worker-alice-daily;
 assert !remoteWorker.serviceConfig ? NetworkNamespacePath;

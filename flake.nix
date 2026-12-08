@@ -101,6 +101,9 @@
           vm-tmux = import ./tests/vm-tmux.nix { inherit pkgs; };
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          egress = import ./tests/egress.nix {
+            inherit self pkgs;
+          };
           vm = import ./tests/vm.nix {
             inherit self pkgs;
           };
