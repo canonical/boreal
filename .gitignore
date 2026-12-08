@@ -5,6 +5,7 @@
 /worker/target/
 /common/target/
 /broker/target/
+/egress/target/
 /admin/target/
 /shell/target/
 /updater/target/

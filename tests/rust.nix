@@ -50,6 +50,7 @@ let
   frameworkPackages = with self.packages.${system}; [
     boreal-admin
     boreal-broker
+    boreal-egress
     boreal-shell
     boreal-updater
   ];
