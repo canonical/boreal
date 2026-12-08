@@ -75,5 +75,6 @@ For examples, see [host configuration](host.md), [VM configuration](vm.md),
 
 ## Packages
 
-`packages.<system>` exposes `boreal-broker`, `boreal-shell`, `boreal-admin`,
-`boreal-build`, and `boreal-updater` on `x86_64-linux` and `aarch64-linux`.
+`packages.<system>` exposes `boreal-broker`, `boreal-egress`, `boreal-shell`,
+`boreal-admin`, `boreal-build`, and `boreal-updater` on `x86_64-linux` and
+`aarch64-linux`.

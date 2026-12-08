@@ -88,6 +88,12 @@ of the Boreal input does not affect that downstream identity.
   `executionNamespaces`. When delegated queues are enabled, task tokens are
   checked against the namespace and queue before completion. Vault operations
   still use the worker owner's vault, independent of the run owner.
+- **Opt-in [worker egress](egress.md)**: The separate `boreal-egress` service
+  binds a proxy listener in each opted-in central worker or vault namespace.
+  That binding selects the hostname-and-port allowlist. The proxy resolves
+  approved names and opens outbound sockets in the host namespace, denying
+  host-local and special addresses. Workers do not get a direct network route,
+  and the Temporal broker does not handle outbound traffic.
 
 Optional [peripheral replicas](remote-workers.md) reach the same broker gate
 over mutual TLS instead of a worker loopback listener. Their exact enrolled

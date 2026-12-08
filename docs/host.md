@@ -151,6 +151,9 @@ service stops. Each central or peripheral replica has its own directories;
 they do not share files and these options do not apply to schedule units.
 Artifact-enabled workers reuse the runtime directory if it is enabled.
 
+Central workers and vaults can opt into [hostname-based egress](egress.md)
+without getting a direct network route.
+
 Build the worker crate with `boreal.lib.buildRustWorker` and list every bin as
 an output, plus `schema`:
 

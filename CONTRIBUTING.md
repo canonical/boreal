@@ -16,6 +16,7 @@ workspace for the framework crates:
 cargo test --manifest-path common/Cargo.toml --locked
 cargo test --manifest-path sdk/Cargo.toml --workspace --locked
 cargo test --manifest-path broker/Cargo.toml --locked
+cargo test --manifest-path egress/Cargo.toml --locked
 cargo test --manifest-path shell/Cargo.toml --locked
 cargo test --manifest-path admin/Cargo.toml --locked
 cargo test --manifest-path updater/Cargo.toml --locked
@@ -24,7 +25,7 @@ cargo test --manifest-path updater/Cargo.toml --locked
 - **SDK features:** See the [SDK checks](sdk/README.md#checks)
   for `schema` and `read-secrets` coverage.
 - **Flake and module changes:** Run `nix flake check`. The flake defines
-  module, template, artifact, and tmux launcher checks, plus a VM check on
+  module, template, artifact, and tmux launcher checks, plus VM checks on
   `x86_64-linux`.
 - **Terminal changes:** Build the shell and run the PTY suite with Python 3.
   On a local terminal outside SSH, `nix run .#boreal-shell` opens the standalone

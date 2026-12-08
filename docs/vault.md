@@ -24,7 +24,8 @@ This is a build check, not filesystem isolation. On central, ordinary workers
 and schedules belonging to a vault-enabled user run under separate systemd
 identities with homes hidden. The vault runs as the owner in its own network
 namespace, reading their existing SSH-managed secret store. It has no default
-external network access; this feature does not add egress.
+external network access. Set `boreal.users.<owner>.vault.egress` to opt into
+[hostname-based egress](egress.md) for the vault, independently of its workers.
 
 The vault participates in the existing central updater shutdown. Deploy an
 authorized workflow change using normal Temporal replay/versioning rules; do not
