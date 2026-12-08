@@ -25,6 +25,7 @@ struct Vault {
     bin: PathBuf,
     runtime: PathBuf,
     spool: PathBuf,
+    https_proxy: Option<String>,
 }
 
 impl Vault {
@@ -40,6 +41,7 @@ impl Vault {
             &self.bin,
             config.path(),
             ctx.info().workflow_run_id.as_deref(),
+            self.https_proxy.as_deref(),
         )
     }
 }
@@ -381,6 +383,7 @@ async fn main() -> worker::Result<()> {
         bin: Rclone::find_binary()?,
         runtime: configured_path("RUNTIME_DIRECTORY")?,
         spool: configured_path("STATE_DIRECTORY")?,
+        https_proxy: rclone::configured_https_proxy()?,
     };
     worker::run("vault", |queue| {
         Ok(WorkerOptions::new(queue)

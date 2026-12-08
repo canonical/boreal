@@ -84,6 +84,11 @@ def run_fixture(root, packaged_vault, delegated, legacy_worker):
         vault_path.mkdir()
         wrapper = vault_path / "rclone"
         wrapper.write_text(f"""#!{tools['sh']}
+if [ "${{HTTPS_PROXY-}}" != "http://127.0.0.1:18080" ] ||
+   [ -n "${{HTTP_PROXY+x}}${{NO_PROXY+x}}${{RCLONE_CONFIG_FIXTURE_PASSWORD+x}}" ]; then
+    printf 'unexpected rclone subprocess environment\\n' >&2
+    exit 1
+fi
 copy= list= action=
 for arg do
     case "$arg" in
@@ -185,12 +190,15 @@ exec {shlex.quote(tools['rclone'])} "$@"
             if delegated:
                 cli("operator", "namespace", "create")
             launch("flash-worker", target / "image-flash", "image-flash")
+            vault_env = dict(env, BOREAL_EGRESS_PROXY="127.0.0.1:18080",
+                             HTTPS_PROXY="http://proxy.invalid:3128", HTTP_PROXY="http://proxy.invalid:3128",
+                             NO_PROXY="*", RCLONE_CONFIG_FIXTURE_PASSWORD="synthetic")
             launch("vault", tools["unshare"], "--user", "--map-root-user", "--mount", tools["sh"], "-ec",
                    'mount --bind "$1" /etc/passwd; '
                    'if [ -d /var/run/nscd ]; then mount --bind "$2" /var/run/nscd; fi; '
                    'test "$(getent passwd 0 | cut -d: -f6)" = "$HOME"; '
                    'export PATH="$4"; exec "$3"',
-                   "sh", passwd, empty, vault, vault_path)
+                   "sh", passwd, empty, vault, vault_path, variables=vault_env)
 
             def snapshot(job):
                 return output("query", job, "--type", "candidates")

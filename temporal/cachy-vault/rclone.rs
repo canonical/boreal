@@ -4,6 +4,7 @@ use std::{
     fmt,
     future::Future,
     io,
+    net::{Ipv4Addr, SocketAddrV4},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -21,6 +22,27 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(55 * 60);
 const MAX_LIST_BYTES: usize = 512 * 1024;
 const MAX_DIAGNOSTIC_BYTES: u64 = 8 * 1024;
+
+pub fn configured_https_proxy() -> io::Result<Option<String>> {
+    env::var_os("BOREAL_EGRESS_PROXY")
+        .as_deref()
+        .map(https_proxy_url)
+        .transpose()
+}
+
+fn https_proxy_url(value: &OsStr) -> io::Result<String> {
+    value
+        .to_str()
+        .and_then(|value| value.parse::<SocketAddrV4>().ok())
+        .filter(|address| *address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0)
+        .map(|address| format!("http://{address}"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BOREAL_EGRESS_PROXY must be a loopback address (127.0.0.1) and a nonzero port",
+            )
+        })
+}
 
 #[derive(Debug)]
 pub struct Error {
@@ -203,6 +225,7 @@ pub struct Rclone<'a> {
     bin: &'a Path,
     config: &'a Path,
     run_id: &'a str,
+    https_proxy: Option<&'a str>,
 }
 
 impl<'a> Rclone<'a> {
@@ -220,11 +243,17 @@ impl<'a> Rclone<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "rclone not on PATH"))
     }
 
-    pub fn new(bin: &'a Path, config: &'a Path, run_id: Option<&'a str>) -> Self {
+    pub fn new(
+        bin: &'a Path,
+        config: &'a Path,
+        run_id: Option<&'a str>,
+        https_proxy: Option<&'a str>,
+    ) -> Self {
         Self {
             bin,
             config,
             run_id: run_id.unwrap_or("unknown"),
+            https_proxy,
         }
     }
 
@@ -393,8 +422,13 @@ impl<'a> Rclone<'a> {
         let run_id = self.run_id;
         let label = operation.label();
         eprintln!("workflow_run_id={run_id} rclone {label}: starting");
-        let child = Command::new(self.bin)
-            .env_clear()
+        let mut command = Command::new(self.bin);
+        command.env_clear();
+        // Use the service's private listener without inheriting proxy overrides or credentials.
+        if let Some(proxy) = self.https_proxy {
+            command.env("HTTPS_PROXY", proxy);
+        }
+        let child = command
             .arg("--config")
             .arg(self.config)
             .args(["--retries", "1", "--log-level", "ERROR"])
@@ -491,6 +525,25 @@ async fn read_output(child: &mut Child, limit: usize) -> Result<Vec<u8>, Kind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_https_proxy_requires_an_explicit_local_listener() {
+        assert_eq!(
+            https_proxy_url(OsStr::new("127.0.0.1:18080")).unwrap(),
+            "http://127.0.0.1:18080"
+        );
+        for invalid in [
+            "",
+            "127.0.0.1:0",
+            "192.0.2.10:18080",
+            "http://127.0.0.1:18080",
+        ] {
+            assert_eq!(
+                https_proxy_url(OsStr::new(invalid)).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn test_lsd_preserves_full_name_after_metadata() {
