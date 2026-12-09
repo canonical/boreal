@@ -82,23 +82,18 @@ impl fmt::Display for Error {
 #[derive(Clone, Copy, Debug)]
 enum Operation {
     ListDirectories,
-    ListFiles,
     Stat,
     Size,
-    ReadMarker,
-    Copy(Transfer),
+    CopyDirectory,
 }
 
 impl Operation {
     fn label(self) -> &'static str {
         match self {
             Self::ListDirectories => "lsd (list build directories)",
-            Self::ListFiles => "lsjson (list files)",
             Self::Stat => "lsjson (stat source)",
             Self::Size => "size (measure build)",
-            Self::ReadMarker => "cat (read latest marker)",
-            Self::Copy(Transfer::File) => "copyto (copy ISO)",
-            Self::Copy(Transfer::Directory) => "copy (copy build directory)",
+            Self::CopyDirectory => "copy (copy build directory)",
         }
     }
 
@@ -112,12 +107,6 @@ impl Operation {
     fn json<'a, T: Deserialize<'a>>(self, output: &'a [u8]) -> Result<T, Error> {
         serde_json::from_slice(output).map_err(|_| self.error(Kind::InvalidJson))
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Transfer {
-    File,
-    Directory,
 }
 
 #[derive(Debug)]
@@ -207,10 +196,8 @@ impl Hint {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct Entry {
-    pub path: String,
-    pub size: i64,
-    pub is_dir: bool,
+struct Stat {
+    is_dir: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -293,36 +280,11 @@ impl<'a> Rclone<'a> {
         operation.json(&output)
     }
 
-    pub async fn list(
+    pub async fn is_directory(
         &self,
         remote: &str,
-        pattern: &str,
         stop: impl Future<Output = ()>,
-    ) -> Result<Vec<Entry>, Error> {
-        let operation = Operation::ListFiles;
-        let output = self
-            .run(
-                operation,
-                [
-                    "lsjson",
-                    "--recursive",
-                    "--files-only",
-                    "--no-modtime",
-                    "--no-mimetype",
-                    "--include",
-                    pattern,
-                    "--",
-                    remote,
-                ],
-                MAX_LIST_BYTES,
-                METADATA_TIMEOUT,
-                stop,
-            )
-            .await?;
-        operation.json(&output)
-    }
-
-    pub async fn stat(&self, remote: &str, stop: impl Future<Output = ()>) -> Result<Entry, Error> {
+    ) -> Result<bool, Error> {
         let operation = Operation::Stat;
         let output = self
             .run(
@@ -340,34 +302,7 @@ impl<'a> Rclone<'a> {
                 stop,
             )
             .await?;
-        operation.json(&output)
-    }
-
-    pub async fn read_small(
-        &self,
-        remote: &str,
-        limit: usize,
-        stop: impl Future<Output = ()>,
-    ) -> Result<Vec<u8>, Error> {
-        self.run(
-            Operation::ReadMarker,
-            ["cat", "--count", &(limit + 1).to_string(), "--", remote],
-            limit,
-            METADATA_TIMEOUT,
-            stop,
-        )
-        .await
-    }
-
-    pub async fn copy_file(
-        &self,
-        remote: &str,
-        target: &Path,
-        max_bytes: u64,
-        stop: impl Future<Output = ()>,
-    ) -> Result<(), Error> {
-        self.copy(Transfer::File, remote, target, max_bytes, stop)
-            .await
+        operation.json::<Stat>(&output).map(|stat| stat.is_dir)
     }
 
     pub async fn copy_directory(
@@ -377,31 +312,21 @@ impl<'a> Rclone<'a> {
         max_bytes: u64,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        self.copy(Transfer::Directory, remote, target, max_bytes, stop)
-            .await
-    }
-
-    async fn copy(
-        &self,
-        transfer: Transfer,
-        remote: &str,
-        target: &Path,
-        max_bytes: u64,
-        stop: impl Future<Output = ()>,
-    ) -> Result<(), Error> {
-        let (verb, flags): (_, &[_]) = match transfer {
-            Transfer::File => ("copyto", &[]),
-            Transfer::Directory => ("copy", &["--create-empty-src-dirs"]),
-        };
         let max_bytes = format!("{}B", max_bytes + 1);
         self.run(
-            Operation::Copy(transfer),
-            [verb, "--disable-http2", "--max-transfer", &max_bytes]
-                .into_iter()
-                .chain(flags.iter().copied())
-                .chain(["--", remote])
-                .map(OsStr::new)
-                .chain([target.as_os_str()]),
+            Operation::CopyDirectory,
+            [
+                "copy",
+                "--disable-http2",
+                "--max-transfer",
+                &max_bytes,
+                "--create-empty-src-dirs",
+                "--",
+                remote,
+            ]
+            .into_iter()
+            .map(OsStr::new)
+            .chain([target.as_os_str()]),
             0,
             TRANSFER_TIMEOUT,
             stop,

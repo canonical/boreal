@@ -51,14 +51,15 @@ browse root, with one slot per preset and one for other custom roots. Cache
 reads do not require the vault. Only a stale or missing snapshot requests a
 fresh listing. `direct` does not browse or resolve a `latest` marker.
 
-Both modes return `{directory_ref, source, bytes}`. The vault copies the tree,
-including empty subdirectories supported by the source backend, and checks the
-file count and total size before publishing it as `cachy-local-dir:<run-id>`.
+Both modes return `{directory_ref, source, bytes}`. The vault copies the entire
+build tree, including manifests, checksums, and empty subdirectories supported
+by the source backend. A build does not need to contain an ISO, and a file
+cannot be downloaded on its own. The vault checks the file count and total size
+before publishing the tree as `cachy-local-dir:<run-id>`.
 The reference points at `<run-id>/` in the private spool; it is not shareable
 and the synthetic flash worker does not consume it. The selection pins a path,
 not the contents of a mutable directory. No archive or Mattermost notification
-is produced. Existing ISO histories keep their original payloads, activities,
-and `cachy-local:<run-id>` receipts.
+is produced.
 
 ## Troubleshoot a download
 
@@ -102,8 +103,8 @@ stderr. For the `ask` workflow, the copy runs in a child with its own run ID.
 
 [`lab.nix`](../../lab.nix) registers the workers and Cachy vault under `sutton`
 on `chopstick` and in the Beijing VM. The vault enables `read-secrets`; only
-`image-download` may invoke `cachy-list-builds`, `cachy-download-build`, and the
-legacy ISO operations. The vault package supplies `rclone`. Boreal supplies
+`image-download` may invoke `cachy-list-builds` and `cachy-download-build`.
+The vault package supplies `rclone`. Boreal supplies
 private systemd directories for the candidate cache, staged configs, and the
 spool.
 
@@ -183,9 +184,7 @@ python3 tests/cachy-https.py
 
 With a multi-namespace Boreal SDK, pass `--delegated` to
 `tests/cachy-download.py` to run the same workflows in a different Temporal
-namespace while keeping the worker and vault queues unchanged. Pass
-`--legacy-worker /path/to/old/image-download` to start an ISO run on the previous
-worker and finish it on the new worker.
+namespace while keeping the worker and vault queues unchanged.
 
 To also verify the packaged vault can run `rclone` without inheriting it from
 the shell, run in the same dev shell:

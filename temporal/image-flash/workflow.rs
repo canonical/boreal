@@ -229,7 +229,7 @@ mod tests {
         assert!(ask.rejected_candidate_id.is_none());
         assert!(
             !Flash {
-                image_ref: "cachy-local:untrusted".into(),
+                image_ref: "cachy-local-dir:untrusted".into(),
                 ..selection
             }
             .valid()

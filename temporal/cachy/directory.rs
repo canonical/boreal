@@ -3,8 +3,6 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
 use temporalio_sdk::activities::ActivityError;
 
-use crate::image;
-
 const SUTTON: &str = "oem-share.sutton";
 const LYONCORE: &str = "oem-share.lyoncore";
 
@@ -45,23 +43,6 @@ pub struct Browse {
 pub struct Download {
     /// Full rclone `remote:path` of the build directory to copy.
     pub source: String,
-}
-
-// Keep the old Temporal input shapes decodable, but only export the new forms.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(untagged)]
-#[schemars(with = "Browse")]
-pub enum BrowseInput {
-    Directory(Browse),
-    Iso(image::Browse),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(untagged)]
-#[schemars(with = "Download")]
-pub enum DownloadInput {
-    Directory(Download),
-    Iso(image::Download),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -166,29 +147,25 @@ mod tests {
     }
 
     #[test]
-    fn test_public_schemas_hide_legacy_iso_inputs() {
-        let browse = schemars::schema_for!(BrowseInput);
-        assert_eq!(browse.as_value()["required"], serde_json::json!(["source"]));
-        assert!(browse.as_value()["properties"].get("share").is_none());
-        let download = schemars::schema_for!(DownloadInput);
-        assert_eq!(
-            download.as_value()["required"],
-            serde_json::json!(["source"])
-        );
-        assert_eq!(
-            download.as_value()["properties"].as_object().unwrap().len(),
-            1
-        );
-
-        for json in [
-            r#"{"share":"sutton","source":"build/a.iso","expected_bytes":42}"#,
-            r#"{"source":"oem-share.sutton:builds/a"}"#,
+    fn test_workflow_inputs_require_only_a_source() {
+        for schema in [
+            schemars::schema_for!(Browse),
+            schemars::schema_for!(Download),
         ] {
-            let input: DownloadInput = serde_json::from_str(json).unwrap();
-            assert_eq!(
-                serde_json::to_value(input).unwrap(),
-                serde_json::from_str::<serde_json::Value>(json).unwrap()
-            );
+            let schema = schema.as_value();
+            assert_eq!(schema["required"], serde_json::json!(["source"]));
+            assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+            assert_eq!(schema["additionalProperties"], false);
         }
+
+        assert!(
+            serde_json::from_str::<Browse>(r#"{"share":"sutton","directory":"build"}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<Download>(
+                r#"{"share":"sutton","source":"build/a.iso","expected_bytes":42}"#
+            )
+            .is_err()
+        );
     }
 }

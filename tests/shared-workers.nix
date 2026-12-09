@@ -30,6 +30,16 @@ in
       }
       {
         assertion =
+          sutton.vault.grants == {
+            image-download = [
+              "cachy-list-builds"
+              "cachy-download-build"
+            ];
+          };
+        message = "Sutton's vault must grant only the build directory activities to image-download.";
+      }
+      {
+        assertion =
           builtins.fromJSON config.environment.etc."boreal/egress.json".text == {
             sutton-vault = [ "oem-share.canonical.com" ];
           }

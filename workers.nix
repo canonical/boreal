@@ -29,8 +29,6 @@ in
       grants.image-download = [
         "cachy-list-builds"
         "cachy-download-build"
-        "cachy-list-images"
-        "cachy-download-image"
       ];
     };
   };

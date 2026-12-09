@@ -15,9 +15,8 @@ use temporalio_sdk::{
 };
 
 use cachy::{
-    cache::{Cache, DirectoryLookup, DirectorySnapshot, Lookup, Snapshot},
-    directory::{self, BrowseInput, DownloadInput},
-    image,
+    cache::{Cache, DirectoryLookup, DirectorySnapshot},
+    directory,
 };
 
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -58,59 +57,18 @@ impl ImageDownloadDirect {
     #[run(name = "image-download-direct")]
     pub async fn run(
         ctx: &mut WorkflowContext<Self>,
-        input: DownloadInput,
-    ) -> WorkflowResult<Receipt> {
-        match input {
-            DownloadInput::Directory(input) => {
-                if directory::normalize(&input.source).is_none() {
-                    return Err(rejected("invalid OEM build directory"));
-                }
-                ctx.execute_activity(
-                    directory::Activities::download_build,
-                    input,
-                    options(ctx.task_queue(), 3600)?,
-                )
-                .await
-                .map(Receipt::Directory)
-                .map_err(activity_failure)
-            }
-            DownloadInput::Iso(input) => {
-                if !input.valid() {
-                    return Err(rejected("invalid image source or expected size"));
-                }
-                ctx.execute_activity(
-                    image::Activities::download_image,
-                    input,
-                    options(ctx.task_queue(), 3600)?,
-                )
-                .await
-                .map(Receipt::Iso)
-                .map_err(activity_failure)
-            }
+        input: directory::Download,
+    ) -> WorkflowResult<directory::Receipt> {
+        if directory::normalize(&input.source).is_none() {
+            return Err(rejected("invalid OEM build directory"));
         }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Receipt {
-    Directory(directory::Receipt),
-    Iso(image::Receipt),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum Candidate {
-    Iso(image::Candidate),
-    Directory(directory::Candidate),
-}
-
-impl Candidate {
-    fn id(&self) -> u32 {
-        match self {
-            Self::Iso(candidate) => candidate.id,
-            Self::Directory(candidate) => candidate.id,
-        }
+        ctx.execute_activity(
+            directory::Activities::download_build,
+            input,
+            options(ctx.task_queue(), 3600)?,
+        )
+        .await
+        .map_err(activity_failure)
     }
 }
 
@@ -119,11 +77,11 @@ impl Candidate {
 pub enum Selection {
     Discovering,
     Waiting {
-        candidates: Vec<Candidate>,
+        candidates: Vec<directory::Candidate>,
         rejection: Option<Rejection>,
     },
     Selected {
-        candidate: Candidate,
+        candidate: directory::Candidate,
     },
     Empty,
     Expired,
@@ -150,7 +108,7 @@ impl Selection {
         {
             match candidates
                 .iter()
-                .find(|candidate| candidate.id() == candidate_id)
+                .find(|candidate| candidate.id == candidate_id)
             {
                 Some(candidate) => {
                     *self = Self::Selected {
@@ -170,14 +128,14 @@ impl Selection {
 
 #[workflow]
 pub struct ImageDownload {
-    input: BrowseInput,
+    input: directory::Browse,
     selection: Selection,
 }
 
 #[workflow_methods]
 impl ImageDownload {
     #[init]
-    fn new(_ctx: &WorkflowContextView, input: BrowseInput) -> Self {
+    fn new(_ctx: &WorkflowContextView, input: directory::Browse) -> Self {
         Self {
             input,
             selection: Selection::Discovering,
@@ -185,29 +143,12 @@ impl ImageDownload {
     }
 
     #[run(name = "image-download")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Receipt> {
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<directory::Receipt> {
         let input = ctx.state(|state| state.input.clone());
-        let (candidates, empty) = match &input {
-            BrowseInput::Directory(input) => (
-                directory_candidates(ctx, input)
-                    .await?
-                    .into_iter()
-                    .map(Candidate::Directory)
-                    .collect::<Vec<_>>(),
-                "no build directories under this source",
-            ),
-            BrowseInput::Iso(input) => (
-                iso_candidates(ctx, input)
-                    .await?
-                    .into_iter()
-                    .map(Candidate::Iso)
-                    .collect(),
-                "no ISO candidates in this directory",
-            ),
-        };
+        let candidates = directory_candidates(ctx, &input).await?;
         if candidates.is_empty() {
             ctx.state_mut(|state| state.selection = Selection::Empty);
-            return Err(rejected(empty));
+            return Err(rejected("no build directories under this source"));
         }
         ctx.state_mut(|state| {
             state.selection = Selection::Waiting {
@@ -233,26 +174,11 @@ impl ImageDownload {
                 return Err(rejected("image selection expired"));
             }
         }
-        let request = ctx.state(|state| match (&input, &state.selection) {
-            (
-                BrowseInput::Directory(_),
-                Selection::Selected {
-                    candidate: Candidate::Directory(candidate),
-                },
-            ) => DownloadInput::Directory(directory::Download {
+        let request = ctx.state(|state| match &state.selection {
+            Selection::Selected { candidate } => directory::Download {
                 source: candidate.source.clone(),
-            }),
-            (
-                BrowseInput::Iso(input),
-                Selection::Selected {
-                    candidate: Candidate::Iso(candidate),
-                },
-            ) => DownloadInput::Iso(image::Download {
-                share: input.share,
-                source: candidate.source.clone(),
-                expected_bytes: Some(candidate.bytes),
-            }),
-            _ => unreachable!("selection wait returned without a matching candidate"),
+            },
+            _ => unreachable!("selection wait returned without a candidate"),
         });
         ctx.start_child_workflow(
             ImageDownloadDirect::run,
@@ -320,43 +246,6 @@ async fn directory_candidates(
     }
 }
 
-async fn iso_candidates(
-    ctx: &WorkflowContext<ImageDownload>,
-    input: &image::Browse,
-) -> WorkflowResult<Vec<image::Candidate>> {
-    if image::directory(&input.directory).is_none() {
-        return Err(rejected("invalid image directory"));
-    }
-    match ctx
-        .execute_activity(Cache::lookup, input.clone(), cache_options())
-        .await
-        .map_err(activity_failure)?
-    {
-        Lookup::Fresh { candidates } => Ok(candidates),
-        Lookup::Missing | Lookup::Stale => {
-            let candidates = ctx
-                .execute_activity(
-                    image::Activities::list_images,
-                    input.clone(),
-                    options(ctx.task_queue(), 90)?,
-                )
-                .await
-                .map_err(activity_failure)?;
-            ctx.execute_activity(
-                Cache::publish,
-                Snapshot {
-                    scope: input.clone(),
-                    candidates: candidates.clone(),
-                },
-                cache_options(),
-            )
-            .await
-            .map_err(activity_failure)?;
-            Ok(candidates)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,10 +259,10 @@ mod tests {
 
     #[test]
     fn test_only_first_valid_selection_wins() {
-        let candidate = Candidate::Directory(directory::Candidate {
+        let candidate = directory::Candidate {
             id: 1,
             source: "oem-share.sutton:builds/build-1".into(),
-        });
+        };
         let mut selection = Selection::Discovering;
         selection.select(1);
         assert!(matches!(selection, Selection::Discovering));

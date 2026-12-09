@@ -14,29 +14,12 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
-use crate::{
-    directory,
-    image::{self, Browse, Candidate, Share},
-};
+use crate::directory;
 
 const MAX_BYTES: u64 = 64 * 1024;
 const FRESH_FOR: Duration = Duration::from_secs(60);
 
 pub struct Cache(Option<PathBuf>);
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Lookup {
-    Missing,
-    Stale,
-    Fresh { candidates: Vec<Candidate> },
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Snapshot {
-    pub scope: Browse,
-    pub candidates: Vec<Candidate>,
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -84,30 +67,6 @@ impl Cache {
         }
         Ok(())
     }
-
-    #[activity(name = "cachy-read-image-snapshot")]
-    pub async fn lookup(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        scope: Browse,
-    ) -> Result<Lookup, ActivityError> {
-        Ok(match self.0.as_deref() {
-            Some(root) => read(root, &scope, SystemTime::now())?,
-            None => Lookup::Missing,
-        })
-    }
-
-    #[activity(name = "cachy-write-image-snapshot")]
-    pub async fn publish(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        snapshot: Snapshot,
-    ) -> Result<(), ActivityError> {
-        if let Some(root) = self.0.as_deref() {
-            write(root, &snapshot)?;
-        }
-        Ok(())
-    }
 }
 
 impl Cache {
@@ -118,34 +77,6 @@ impl Cache {
                 .filter(|path| path.is_absolute()),
         )
     }
-}
-
-fn name(share: Share) -> &'static str {
-    match share {
-        Share::Sutton => "image-sutton.json",
-        Share::Lyoncore => "image-lyoncore.json",
-    }
-}
-
-fn read(root: &Path, scope: &Browse, now: SystemTime) -> io::Result<Lookup> {
-    let Some((snapshot, modified)) = read_snapshot::<Snapshot>(root, name(scope.share))? else {
-        return Ok(Lookup::Missing);
-    };
-    if name(snapshot.scope.share) != name(scope.share)
-        || image::directory(&snapshot.scope.directory) != image::directory(&scope.directory)
-    {
-        return Ok(Lookup::Missing);
-    }
-    match now.duration_since(modified) {
-        Ok(age) if age < FRESH_FOR => Ok(Lookup::Fresh {
-            candidates: snapshot.candidates,
-        }),
-        _ => Ok(Lookup::Stale),
-    }
-}
-
-fn write(root: &Path, snapshot: &Snapshot) -> io::Result<()> {
-    write_snapshot(root, name(snapshot.scope.share), snapshot)
 }
 
 fn directory_name(scope: &str) -> &'static str {
@@ -161,9 +92,7 @@ fn directory_name(scope: &str) -> &'static str {
 }
 
 fn read_directories(root: &Path, scope: &str, now: SystemTime) -> io::Result<DirectoryLookup> {
-    let Some((snapshot, modified)) =
-        read_snapshot::<DirectorySnapshot>(root, directory_name(scope))?
-    else {
+    let Some((snapshot, modified)) = read_snapshot(root, directory_name(scope))? else {
         return Ok(DirectoryLookup::Missing);
     };
     if snapshot.root != scope {
@@ -177,10 +106,7 @@ fn read_directories(root: &Path, scope: &str, now: SystemTime) -> io::Result<Dir
     }
 }
 
-fn read_snapshot<T: serde::de::DeserializeOwned>(
-    root: &Path,
-    name: &str,
-) -> io::Result<Option<(T, SystemTime)>> {
+fn read_snapshot(root: &Path, name: &str) -> io::Result<Option<(DirectorySnapshot, SystemTime)>> {
     let file = match File::open(root.join(name)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -200,14 +126,14 @@ fn read_snapshot<T: serde::de::DeserializeOwned>(
     Ok(Some((snapshot, meta.modified()?)))
 }
 
-fn write_snapshot(root: &Path, name: &str, snapshot: &impl Serialize) -> io::Result<()> {
+fn write_snapshot(root: &Path, name: &str, snapshot: &DirectorySnapshot) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("cache snapshot exceeds size limit"));
     }
     let tmp = root.join(format!(
-        ".image-snapshot-{}-{}",
+        ".build-snapshot-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -241,6 +167,10 @@ mod tests {
             directory_name(directory::Source::Oem2604A.root().unwrap()),
             name
         );
+        assert!(matches!(
+            read_directories(&root, scope, SystemTime::now()).unwrap(),
+            DirectoryLookup::Missing
+        ));
         write_snapshot(
             &root,
             name,
@@ -262,49 +192,6 @@ mod tests {
         assert!(matches!(
             read_directories(&root, other, modified).unwrap(),
             DirectoryLookup::Missing
-        ));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn test_snapshot_scope_and_freshness() {
-        let root = std::env::temp_dir().join(format!("image-cache-test-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let scope = Browse {
-            share: Share::Sutton,
-            directory: "latest".into(),
-        };
-        assert!(matches!(
-            read(&root, &scope, SystemTime::now()).unwrap(),
-            Lookup::Missing
-        ));
-        write(
-            &root,
-            &Snapshot {
-                scope: scope.clone(),
-                candidates: Vec::new(),
-            },
-        )
-        .unwrap();
-        let modified = fs::metadata(root.join(name(scope.share)))
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert!(matches!(
-            read(&root, &scope, modified).unwrap(),
-            Lookup::Fresh { .. }
-        ));
-        assert!(matches!(
-            read(&root, &scope, modified + FRESH_FOR).unwrap(),
-            Lookup::Stale
-        ));
-        let different = Browse {
-            directory: "build-1".into(),
-            ..scope
-        };
-        assert!(matches!(
-            read(&root, &different, modified).unwrap(),
-            Lookup::Missing
         ));
         fs::remove_dir_all(root).unwrap();
     }
