@@ -14,7 +14,7 @@ the [vault setup](#vault-deployment-prerequisites) first.
 
 | Launch | Input |
 | --- | --- |
-| `run image-download/sutton` (`ask`) | `source`: a named preset or `{"custom":"remote:path"}`. Query `candidates`, then signal `select-image` with `{"candidate_id":1}`. |
+| `run image-download/sutton` (`ask`) | `source`: a named preset or `{"custom":"remote:path"}`. Query `candidates`, then signal `select-image` with a JSON integer such as `1`. |
 | `run image-download/sutton --workflow direct` | `source`: the full `remote:path` of the build directory. No preset or separate build ID. |
 
 | `ask` source | Browse root |
@@ -32,14 +32,18 @@ not candidates, including files named `latest`.
 ```text
 run image-download/sutton --id choose-build --input-json '{"source":"oem-26.04b"}'
 send-message query choose-build candidates
-send-message signal choose-build select-image --input-json '{"candidate_id":1}'
+send-message signal choose-build select-image 1
 result choose-build
 ```
 
-Wait for the query to report `waiting` before sending the signal. An invalid
-ID leaves the run waiting and appears in `rejection`. The first valid selection
+Wait for the query to report `waiting` before sending the signal. An unknown
+ID leaves the run waiting and appears in `rejection`. Missing or malformed
+payloads, including the old object form, are ignored. The first valid selection
 wins; it starts the `direct` child with the exact path without listing again.
-Unselected runs expire after ten minutes. For automation, pass that same path
+Unselected runs expire after ten minutes. If your Boreal shell predates
+positional JSON, use `send-message signal choose-build select-image --input-json 1`.
+Before deploying this worker, make sure no run needs to replay a selection
+recorded with the old object payload. For automation, pass the selected path
 directly:
 
 ```text

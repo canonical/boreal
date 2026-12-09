@@ -202,9 +202,9 @@ exec {shlex.quote(tools['rclone'])} "$@"
             def snapshot(job):
                 return output("query", job, "--type", "candidates")
 
-            def signal(job, candidate_id):
-                cli("workflow", "signal", "--workflow-id", job, "--name", "select-image",
-                    "--input", json.dumps({"candidate_id": candidate_id}))
+            def signal(job, payload=None):
+                args = () if payload is None else ("--input", json.dumps(payload))
+                cli("workflow", "signal", "--workflow-id", job, "--name", "select-image", *args)
 
             def waiting(job):
                 def status():
@@ -221,6 +221,8 @@ exec {shlex.quote(tools['rclone'])} "$@"
             workflow("image-download", "interactive", source="oem-26.04b")
             ready = waiting("interactive")
             assert ready["candidates"] == [{"id": 1, "source": first}, {"id": 2, "source": second}]
+            signal("interactive", {"candidate_id": 2})
+            signal("interactive")
             signal("interactive", 99)
             wait_for(lambda: snapshot("interactive").get("rejection") == {"candidate_id": 99, "reason": "unknown candidate id"})
             populate(source / "20261126-1000", {"new.iso": b"inserted after listing"})

@@ -7,6 +7,10 @@ use futures::{
 };
 use serde::{Deserialize, Serialize};
 use temporalio_common::RetryPolicy;
+use temporalio_common::data_converters::{
+    GenericPayloadConverter, RawValue, SerializationContext, SerializationContextData,
+    WorkflowSerializationContext,
+};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityCancellationType, ActivityExecutionError, ActivityOptions, ApplicationFailure,
@@ -91,12 +95,6 @@ pub enum Selection {
 pub struct Rejection {
     candidate_id: u32,
     reason: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pick {
-    candidate_id: u32,
 }
 
 impl Selection {
@@ -197,8 +195,14 @@ impl ImageDownload {
     }
 
     #[signal(name = "select-image")]
-    fn select_image(&mut self, _ctx: &mut SyncWorkflowContext<Self>, pick: Pick) {
-        self.selection.select(pick.candidate_id);
+    fn select_image(&mut self, ctx: &mut SyncWorkflowContext<Self>, input: RawValue) {
+        // A typed signal decode error would repeatedly fail the workflow task.
+        let converter = ctx.payload_converter();
+        let context = SerializationContextData::Workflow(WorkflowSerializationContext::new());
+        let context = SerializationContext::new(&context, converter);
+        if let Ok(id) = converter.from_payloads::<u32>(&context, input.payloads) {
+            self.selection.select(id);
+        }
     }
 }
 
