@@ -66,6 +66,12 @@ pub fn parse(raw: &str) -> Result<Value, String> {
     })
 }
 
+/// Formats response JSON without applying the workflow input size limit.
+pub fn pretty_json(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    serde_json::to_string_pretty(&value).ok()
+}
+
 pub fn validate_handler_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
         || name.len() > 255
@@ -94,5 +100,15 @@ mod tests {
                 .is_err()
         );
         assert!(Schema::new(json!({"$ref":"file:///not-a-local-schema.json"})).is_err());
+    }
+
+    #[test]
+    fn test_pretty_json_preserves_field_order_and_number_precision() {
+        let raw = r#"{"status":"waiting","id":18446744073709551616}"#;
+        assert_eq!(
+            pretty_json(raw).as_deref(),
+            Some("{\n  \"status\": \"waiting\",\n  \"id\": 18446744073709551616\n}")
+        );
+        assert_eq!(pretty_json("not JSON"), None);
     }
 }

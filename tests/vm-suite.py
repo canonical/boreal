@@ -587,7 +587,7 @@ def test_workflow_messages() -> None:
     try:
         alice.wait_for(b"Boreal lab shell (alice)")
         alice.send((shlex.join(snapshot) + "\r").encode())
-        alice.wait_for(b'"updated"', b'"count"')
+        alice.wait_for(b'  "label": "updated",', b'  "count": 7')
     finally:
         alice.close()
 

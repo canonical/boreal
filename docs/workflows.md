@@ -75,12 +75,13 @@ Messaging uses Temporal's standard JSON payload encoding; custom codecs and
 binary payloads are not supported.
 
 `Signal accepted.` means Temporal accepted the signal, not that the workflow
-handled it. A query reads workflow state and prints JSON. An update can change
-state and prints the handler's result as JSON. The broker allows up to 8 seconds
-to resolve the workflow and then up to 15 seconds for Temporal to respond. If
-a signal or update times out after dispatch or the connection drops, it may
-still have been accepted or applied. Do not blindly retry; check workflow state
-or use a handler designed to tolerate retries.
+handled it. A query reads workflow state and pretty-prints JSON in the
+interactive shell; non-interactive commands keep the original JSON. An update
+can change state and prints the handler's result as JSON. The broker allows up
+to 8 seconds to resolve the workflow and then up to 15 seconds for Temporal to
+respond. If a signal or update times out after dispatch or the connection drops,
+it may still have been accepted or applied. Do not blindly retry; check workflow
+state or use a handler designed to tolerate retries.
 
 The standalone mock preview does not support messaging.
 

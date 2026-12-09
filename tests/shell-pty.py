@@ -600,10 +600,11 @@ def main():
             result_req = b"\x05" + owner + workflow_id
             running = b"\x05\x02" + run_id
             result_checked = threading.Event()
+            progress = b'{"status":"waiting","candidates":[{"id":1}]}'
             replies = {
                 b"\x09": b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01",
                 send_message_req(1, b"select-image", b"1"): b"\x0c",
-                send_message_req(2, b"progress"): b"\x0d" + wire_str(b'{"done":false}'),
+                send_message_req(2, b"progress"): b"\x0d" + wire_str(progress),
                 send_message_req(3, b"set_label", b'"reviewed"\n'): b"\x0d" + wire_str(b'"reviewed"'),
                 send_message_req(3, b"missing"): b"\x09\x03" + wire_str(b"handler not found"),
                 run_req: b"\x02" + owner + worker + wire_str(b"DemoWorkflow") + workflow_id + run_id,
@@ -639,13 +640,18 @@ def main():
                         " is \u2744\ufe0f \x1b[36munknown\x1b[0m".encode(),
                         b"\r\n" + drain_badge + b"\x1b[39m" + ok_arrow,
                     )
+                    os.write(fd, b"send-message query suite/job/alice progress\r")
+                    expect(
+                        b'{\r\n  "status": "waiting",\r\n  "candidates": [\r\n    {\r\n      "id": 1',
+                        ok_arrow,
+                    )
                     os.write(fd, b"send-message signal suite/job/alice select-image 1\r")
                     expect(b"Signal accepted.", ok_arrow)
 
                 run_rc_pty_session("edit_mode: emacs\n", verify_live_summary)
 
                 for args, stdin, stdout in [
-                    ("query suite/job/alice progress", b"", b'{"done":false}\n'),
+                    ("query suite/job/alice progress", b"", progress + b"\n"),
                     ("signal suite/job/alice select-image 1", b"", b"Signal accepted.\n"),
                     ("update suite/job/alice set_label --input-json -", b'"reviewed"\n', b'"reviewed"\n'),
                 ]:

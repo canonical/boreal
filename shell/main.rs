@@ -362,6 +362,11 @@ fn execute_action(action: Action, mode: &Mode, interactive: bool) -> Result<bool
                     ),
                 })?;
             match (kind, &resp) {
+                (MessageKind::Query, Response::MessageResult { output }) if interactive => {
+                    let pretty = input::pretty_json(output);
+                    println!("{}", pretty.as_deref().unwrap_or(output));
+                    Ok(true)
+                }
                 (MessageKind::Signal, Response::SignalAccepted)
                 | (MessageKind::Query | MessageKind::Update, Response::MessageResult { .. })
                 | (_, Response::Error { .. }) => Ok(client::print_response(&resp, mode.is_mock())),
