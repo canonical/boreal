@@ -270,6 +270,14 @@ impl Context {
             .arg(execution_arg());
 
         let message = |verb, about| {
+            let payload = Arg::new("payload")
+                .value_name("JSON")
+                .allow_negative_numbers(true)
+                .conflicts_with("input-json")
+                .help("One JSON argument; omit both input forms for no arguments");
+            let input_json = input_json_arg()
+                .allow_hyphen_values(true)
+                .help("Alternative to positional JSON; use - to read non-interactive stdin");
             Command::new(verb)
                 .about(about)
                 .arg(execution_arg().required(true))
@@ -279,9 +287,8 @@ impl Context {
                         .help("Workflow message name")
                         .required(true),
                 )
-                .arg(input_json_arg().allow_hyphen_values(true).help(
-                    "One JSON argument, or - to read non-interactive stdin; omit for no arguments",
-                ))
+                .arg(payload)
+                .arg(input_json)
         };
         let send_message_cmd = Command::new("send-message")
             .about("Send a query, signal, or update to a workflow")
@@ -473,8 +480,9 @@ impl Context {
                     .get_one::<String>("name")
                     .expect("required message name");
                 input::validate_handler_name(name).map_err(|e| invalid(&mut cmd, e))?;
-                let input = message.get_one::<String>("input-json").cloned();
-                if let Some(raw) = input.as_deref().filter(|raw| *raw != "-") {
+                let flag = message.get_one::<String>("input-json");
+                let positional = message.get_one::<String>("payload");
+                if let Some(raw) = positional.or(flag.filter(|raw| raw.as_str() != "-")) {
                     input::parse(raw).map_err(|e| invalid(&mut cmd, e))?;
                 }
                 Action::SendMessage {
@@ -482,7 +490,7 @@ impl Context {
                     owner,
                     kind,
                     name: name.clone(),
-                    input,
+                    input: positional.or(flag).cloned(),
                 }
             }
             Some(("permissions", sub)) => match sub.get_one::<String>("user").cloned() {
@@ -816,6 +824,27 @@ mod tests {
                 None,
             ),
             (
+                "send-message signal job select-image 1",
+                "job",
+                MessageKind::Signal,
+                "select-image",
+                Some("1"),
+            ),
+            (
+                "send-message query job current_state -2",
+                "job",
+                MessageKind::Query,
+                "current_state",
+                Some("-2"),
+            ),
+            (
+                r#"send-message update job setLabel '"reviewed"'"#,
+                "job",
+                MessageKind::Update,
+                "setLabel",
+                Some(r#""reviewed""#),
+            ),
+            (
                 "send-message query suite/job/alice current_state --input-json -",
                 "suite/job",
                 MessageKind::Query,
@@ -872,8 +901,12 @@ mod tests {
             "send-message query temporal-sys-forbidden current_state",
             "send-message update job ' '",
             "send-message update job 'private-value extra'",
+            "send-message signal job notify private-value",
+            "send-message signal job notify -",
+            "send-message signal job notify 1 2",
+            "send-message signal job notify 1 --input-json 2",
             "send-message signal job notify --input-json 'private-value'",
-            "send-message signal job notify --input-json {} private-value",
+            "send-message signal job notify --input-json {} 1",
             "--no-ask send-message signal job notify --input-json {} private-value",
             "send-message signal job notify --input-json null --input-json private-value",
         ] {

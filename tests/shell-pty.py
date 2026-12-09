@@ -274,7 +274,7 @@ def main():
             wait_for(b"greet ", b"--input-json", b"'{ \"name\": \"Alice\", \"wait_seconds\": 5 }'")
             os.write(master, b"\r")
             wait_for(b"[mock] started DemoWorkflow", ok_arrow)
-            os.write(master, b"send-message signal sample-1 notify --input-json '\"message-history-marker\"'\r")
+            os.write(master, b"send-message signal sample-1 notify '\"message-history-marker\"'\r")
             wait_for(b"send-message is unavailable in the standalone mock preview", err_arrow)
             disk_history = (tmp_path / "boreal.history").read_bytes()
             assert disk_history.splitlines()[-2:] == [
@@ -602,7 +602,7 @@ def main():
             result_checked = threading.Event()
             replies = {
                 b"\x09": b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01",
-                send_message_req(1, b"notify"): b"\x0c",
+                send_message_req(1, b"select-image", b"1"): b"\x0c",
                 send_message_req(2, b"progress"): b"\x0d" + wire_str(b'{"done":false}'),
                 send_message_req(3, b"set_label", b'"reviewed"\n'): b"\x0d" + wire_str(b'"reviewed"'),
                 send_message_req(3, b"missing"): b"\x09\x03" + wire_str(b"handler not found"),
@@ -639,13 +639,14 @@ def main():
                         " is \u2744\ufe0f \x1b[36munknown\x1b[0m".encode(),
                         b"\r\n" + drain_badge + b"\x1b[39m" + ok_arrow,
                     )
-                    os.write(fd, b"send-message signal suite/job/alice notify\r")
+                    os.write(fd, b"send-message signal suite/job/alice select-image 1\r")
                     expect(b"Signal accepted.", ok_arrow)
 
                 run_rc_pty_session("edit_mode: emacs\n", verify_live_summary)
 
                 for args, stdin, stdout in [
                     ("query suite/job/alice progress", b"", b'{"done":false}\n'),
+                    ("signal suite/job/alice select-image 1", b"", b"Signal accepted.\n"),
                     ("update suite/job/alice set_label --input-json -", b'"reviewed"\n', b'"reviewed"\n'),
                 ]:
                     result = subprocess.run(

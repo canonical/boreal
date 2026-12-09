@@ -530,7 +530,7 @@ def test_workflow_messages() -> None:
     target = f"{workflow_id}/alice"
     initial = {"label": "initial", "count": 1}
     updated = {"label": "updated", "count": 7}
-    finish = ("send-message", "signal", workflow_id, "finish", "--input-json")
+    finish = ("send-message", "signal", workflow_id, "finish")
 
     # Sending a message must not start a workflow.
     ssh("alice", *finish, json.dumps("not started"), error="not found|does not exist")

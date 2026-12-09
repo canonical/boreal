@@ -112,11 +112,18 @@ fn message_selector(args: &[String]) -> Option<String> {
                     has_input = true;
                     continue;
                 }
-                _ if word.starts_with('-') && word != "-" => return None,
+                _ if slots.len() != 0 && word.starts_with('-') && word != "-" => return None,
                 _ => {}
             }
         }
-        *slots.next()? = Some(word);
+        if let Some(slot) = slots.next() {
+            *slot = Some(word);
+        } else if !has_input {
+            input::parse(word).ok()?;
+            has_input = true;
+        } else {
+            return None;
+        }
     }
 
     let [Some(id), Some(handler)] = selectors else {
@@ -550,6 +557,14 @@ mod tests {
         let mut history = memory();
         for (line, expected) in [
             (
+                r#"send-message signal sample-1 notify '"private-value"'"#,
+                "send-message signal sample-1 notify",
+            ),
+            (
+                "send-message signal sample-1 select-image -2",
+                "send-message signal sample-1 select-image",
+            ),
+            (
                 r#"send-message signal sample-1 notify --input-json '"private-value"'"#,
                 "send-message signal sample-1 notify",
             ),
@@ -584,6 +599,10 @@ mod tests {
             "send-message signal job 'not one name'",
             "send-message signal job notify --input-json",
             "send-message signal --input-json { fragment notify",
+            "send-message signal job notify -",
+            "send-message signal job notify 1 2",
+            "send-message signal job notify 1 --input-json 2",
+            "send-message signal job notify --input-json 2 1",
             "send-message signal job notify --input-json {} fragment",
             "send-message signal job notify --input-json null --input-json -",
         ] {

@@ -58,19 +58,19 @@ example, if a workflow exposes handlers named `resume`, `progress`, and
 ```text
 send-message signal job-42 resume
 send-message query job-42 progress
-send-message update job-42 set-label --input-json '"reviewed"'
+send-message update job-42 set-label '"reviewed"'
 ```
 
-The syntax is `send-message signal|query|update ID[/OWNER] NAME [--input-json JSON|-]`.
+The syntax is `send-message signal|query|update ID[/OWNER] NAME [JSON]`.
 Queries require `read`; signals and updates require `write`. Neither permission
 implies the other. An update can return its handler's response without granting
 access to workflow results or history. As with `result`, append `/OWNER`
 explicitly if the ID itself contains a slash.
 
 Use handler names documented by your lab; Boreal does not discover names or
-prompt for arguments. Omitting `--input-json` passes no arguments. Supplying
-it passes exactly one JSON value as one argument; an array is one argument,
-and `null` is different from omitting the option.
+prompt for arguments. Append one JSON value (for example, `1`), or use
+`--input-json JSON` instead. Use `--input-json -` to read non-interactive stdin.
+An array is one argument, and `null` is different from omitting the argument.
 Messaging uses Temporal's standard JSON payload encoding; custom codecs and
 binary payloads are not supported.
 
@@ -115,8 +115,8 @@ In a deployed lab, `~/boreal.history` keeps up to 2,000 interactive command
 selectors, not workflow inputs or scripted invocations. Up Arrow can recall
 an exact `run` line (up to 16 KiB) during the same session. After reconnecting,
 only the selectors remain. For `send-message`, history saves the message kind,
-workflow selector, and handler name. The `--input-json` argument is never
-saved, even within the same session. Re-enter any payload before resending.
+workflow selector, and handler name. Payloads are never saved, even within the
+same session. Re-enter any payload before resending.
 
 Never put secrets in workflow inputs, results, or messages, including message
 responses. Temporal can retain workflow data, and command lines can be logged.
