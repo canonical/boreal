@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "boreal-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "serde_json",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "boreal-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "boreal-common",
  "clap",

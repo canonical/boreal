@@ -26,7 +26,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "boreal-updater";
-  version = "0.1.0";
+  version = (lib.importTOML ../updater/Cargo.toml).package.version;
   inherit src;
   sourceRoot = "${src.name}/updater";
   cargoLock.lockFile = ../updater/Cargo.lock;

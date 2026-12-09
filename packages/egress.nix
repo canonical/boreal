@@ -21,7 +21,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "boreal-egress";
-  version = "0.1.0";
+  version = (lib.importTOML ../egress/Cargo.toml).workspace.package.version;
   inherit src;
   sourceRoot = "${src.name}/egress";
   cargoLock.lockFile = ../egress/Cargo.lock;

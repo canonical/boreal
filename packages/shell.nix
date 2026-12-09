@@ -21,7 +21,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "boreal-shell";
-  version = "0.1.0";
+  version = (lib.importTOML ../shell/Cargo.toml).workspace.package.version;
   inherit src;
   sourceRoot = "${src.name}/shell";
   cargoLock.lockFile = ../shell/Cargo.lock;

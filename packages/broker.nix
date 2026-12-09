@@ -13,7 +13,7 @@ let
   fs = lib.fileset;
   pname = "boreal-broker";
   common = {
-    version = "0.1.0";
+    version = (lib.importTOML ../broker/Cargo.toml).package.version;
     src =
       if brokerSrc != null then
         brokerSrc

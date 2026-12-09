@@ -23,7 +23,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "boreal-admin";
-  version = "0.1.0";
+  version = (lib.importTOML ../admin/Cargo.toml).package.version;
   inherit src;
   sourceRoot = "${src.name}/admin";
   cargoLock.lockFile = ../admin/Cargo.lock;
