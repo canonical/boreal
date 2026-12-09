@@ -70,6 +70,19 @@ does not precompile test-only dependencies. To inspect or prebuild it, use
 the package's `cargoArtifacts` attribute (for example,
 `nix build .#example-worker.cargoArtifacts --no-link`).
 
+The framework's `boreal-broker` likewise reuses its compiled dependencies across
+Rust source edits. Its dependency output is `.#boreal-broker.cargoArtifacts`.
+The flake package and the default NixOS broker service use the same build. No
+remote cache is required. To prebuild the broker's dependency output and keep
+it in the local Nix store across garbage collection, leave this result link in
+place:
+
+```sh
+nix build .#boreal-broker.cargoArtifacts --out-link result-broker-deps
+```
+
+For a worker, use its own `cargoArtifacts` attribute and a separate result link.
+
 For examples, see [host configuration](host.md), [VM configuration](vm.md),
 [workflow artifacts](artifacts.md), and the [Boreal SDK](../sdk/README.md).
 

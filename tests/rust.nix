@@ -47,6 +47,14 @@ let
   };
   wrappedVault = vault { runtimeInputs = [ pkgs.hello ]; };
   system = pkgs.stdenv.hostPlatform.system;
+  broker = self.packages.${system}.boreal-broker;
+  changedBroker = broker.override {
+    brokerSrc = pkgs.lib.cleanSourceWith {
+      inherit (broker) src;
+      inherit (broker.src) name;
+      filter = path: _: baseNameOf path != "ledger.rs";
+    };
+  };
   frameworkPackages = with self.packages.${system}; [
     boreal-admin
     boreal-broker
@@ -112,6 +120,10 @@ assert builtins.all
   ];
 assert usesToolchain defaultToolchain cached.cargoArtifacts;
 assert usesNixpkgsPlatform (worker platformOverride).cargoArtifacts;
+assert usesToolchain defaultToolchain broker.cargoArtifacts;
+assert broker.drvPath != changedBroker.drvPath;
+assert broker.cargoArtifacts.drvPath == changedBroker.cargoArtifacts.drvPath;
+assert (host { }).config.boreal.brokerPackage.drvPath == broker.drvPath;
 assert
   (host { }).config.boreal.shellPackage.drvPath == self.packages.${system}.boreal-shell.drvPath;
 assert

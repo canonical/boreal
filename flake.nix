@@ -25,6 +25,8 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       rust = import ./lib/rust.nix { inherit rust-overlay; };
+      rustPlatformFor = pkgs: rust.platform pkgs (rust.toolchain pkgs);
+      packagesFor = pkgs: rustPlatform: import ./packages { inherit pkgs crane rustPlatform; };
       borealLib = import ./lib {
         inherit
           self
@@ -34,10 +36,11 @@
           ;
       };
       borealModule =
-        { pkgs, ... }:
+        { pkgs, borealRustPlatform, ... }:
         {
           imports = [ ./modules ];
-          _module.args.borealRustPlatform = rust.platform pkgs (rust.toolchain pkgs);
+          _module.args.borealRustPlatform = rustPlatformFor pkgs;
+          _module.args.borealPackages = packagesFor pkgs borealRustPlatform;
         };
     in
     {
@@ -54,13 +57,7 @@
         description = "Starter Boreal downstream lab with Temporal Rust worker and QEMU VM";
       };
 
-      packages = forAllSystems (
-        pkgs:
-        import ./packages {
-          inherit pkgs;
-          rustPlatform = rust.platform pkgs (rust.toolchain pkgs);
-        }
-      );
+      packages = forAllSystems (pkgs: packagesFor pkgs (rustPlatformFor pkgs));
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

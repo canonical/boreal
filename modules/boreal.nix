@@ -3,6 +3,7 @@
   lib,
   pkgs,
   borealRustPlatform,
+  borealPackages,
   self ? null,
   ...
 }:
@@ -259,8 +260,8 @@ in
 
     brokerPackage = mkOption {
       type = types.package;
-      default = pkgs.callPackage ../packages/broker.nix { rustPlatform = borealRustPlatform; };
-      defaultText = lib.literalExpression "pkgs.callPackage ../packages/broker.nix { rustPlatform = borealRustPlatform; }";
+      default = borealPackages.boreal-broker;
+      defaultText = lib.literalExpression "borealPackages.boreal-broker";
       description = "Boreal policy broker and worker gRPC gate package.";
     };
 
