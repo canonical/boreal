@@ -67,6 +67,78 @@ fn workflow_id(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+fn validate_selector(value: &str, worker: bool) -> Option<()> {
+    let (target, owner) = command::split_selector(value).ok()?;
+    if worker {
+        name(target)?;
+    } else {
+        workflow_id(target)?;
+    }
+    if let Some(owner) = owner {
+        name(owner)?;
+    }
+    Some(())
+}
+
+fn message_selector(args: &[String]) -> Option<String> {
+    let mut args = args.iter().map(String::as_str);
+    let kind = match args.next()? {
+        "--no-ask" => args.next()?,
+        kind => kind,
+    };
+    if !matches!(kind, "signal" | "query" | "update") {
+        return None;
+    }
+
+    let mut selectors = [None; 2];
+    let mut slots = selectors.iter_mut();
+    let mut has_input = false;
+    let mut positional_only = false;
+    while let Some(word) = args.next() {
+        if !positional_only {
+            let (flag, attached) = split_flag(word);
+            match flag {
+                "--" if attached.is_none() => {
+                    positional_only = true;
+                    continue;
+                }
+                "--no-ask" if attached.is_none() => continue,
+                "--input-json" if !has_input => {
+                    // Do not mistake pieces of malformed JSON for selectors.
+                    let value = attached.or_else(|| args.next())?;
+                    if value != "-" {
+                        input::parse(value).ok()?;
+                    }
+                    has_input = true;
+                    continue;
+                }
+                _ if word.starts_with('-') && word != "-" => return None,
+                _ => {}
+            }
+        }
+        *slots.next()? = Some(word);
+    }
+
+    let [Some(id), Some(handler)] = selectors else {
+        return None;
+    };
+    validate_selector(id, false)?;
+    input::validate_handler_name(handler).ok()?;
+    let end_of_options = if handler.starts_with('-') && handler != "-" {
+        " --"
+    } else {
+        ""
+    };
+    let handler = shlex::try_quote(handler).ok()?;
+    let entry = format!("send-message {kind} {id}{end_of_options} {handler}");
+    (entry.len() <= MAX_ENTRY_BYTES).then_some(entry)
+}
+
+fn split_flag(word: &str) -> (&str, Option<&str>) {
+    word.split_once('=')
+        .map_or((word, None), |(flag, value)| (flag, Some(value)))
+}
+
 fn canonical(line: &str) -> Option<String> {
     if line.len() > input::MAX_BYTES + MAX_ENTRY_BYTES
         || line.bytes().any(|b| b.is_ascii_control() && b != b'\t')
@@ -84,6 +156,8 @@ fn canonical(line: &str) -> Option<String> {
             secret::validate_name(key).ok()?;
             return Some(format!("secrets {action} {key}"));
         }
+        ("send-message", args) => return message_selector(args),
+        ("--no-ask", [cmd, args @ ..]) if cmd == "send-message" => return message_selector(args),
         ("run" | "list" | "status" | "result" | "view" | "cancel", _) => {}
         _ => return None,
     }
@@ -98,9 +172,7 @@ fn canonical(line: &str) -> Option<String> {
         if word == "--" {
             break;
         }
-        let (flag, attached) = word
-            .split_once('=')
-            .map_or((word, None), |(flag, value)| (flag, Some(value)));
+        let (flag, attached) = split_flag(word);
         match flag {
             "--no-ask" if attached.is_none() => {}
             "--follow" if run && attached.is_none() => {}
@@ -124,15 +196,7 @@ fn canonical(line: &str) -> Option<String> {
             _ if word.starts_with('-') => break,
             _ if selector.is_none() => {
                 if run || required_id {
-                    let (target, owner) = command::split_selector(word).ok()?;
-                    if run {
-                        name(target)?;
-                    } else {
-                        workflow_id(target)?;
-                    }
-                    if let Some(owner) = owner {
-                        name(owner)?;
-                    }
+                    validate_selector(word, run)?;
                 } else {
                     name(word)?;
                 }
@@ -464,11 +528,6 @@ mod tests {
             ("permissions bob", Some("permissions bob")),
             ("secrets set api_key", Some("secrets set api_key")),
             ("secrets set api_key private-value", None),
-            ("send-message signal sample-1 notify", None),
-            (
-                r#"send-message update sample-1 set-state --input-json '"private-value"'"#,
-                None,
-            ),
             ("unknown private-value", None),
         ];
         for (line, expected) in cases {
@@ -483,6 +542,52 @@ mod tests {
         ] {
             let saved = history.save(HistoryItem::from_command_line(line)).unwrap();
             assert_eq!(saved.command_line, recalled);
+        }
+    }
+
+    #[test]
+    fn test_send_message_history_keeps_only_validated_selectors() {
+        let mut history = memory();
+        for (line, expected) in [
+            (
+                r#"send-message signal sample-1 notify --input-json '"private-value"'"#,
+                "send-message signal sample-1 notify",
+            ),
+            (
+                "send-message query --input-json=- suite/job/alice current_state",
+                "send-message query suite/job/alice current_state",
+            ),
+            (
+                "--no-ask send-message update job --input-json -1e-2 setLabel",
+                "send-message update job setLabel",
+            ),
+            (
+                "send-message signal job -- '--notify'",
+                "send-message signal job -- --notify",
+            ),
+            (
+                "send-message signal job '#notify'",
+                "send-message signal job '#notify'",
+            ),
+        ] {
+            assert_eq!(canonical(line).as_deref(), Some(expected), "{line}");
+            assert_eq!(canonical(expected).as_deref(), Some(expected));
+            let saved = history.save(HistoryItem::from_command_line(line)).unwrap();
+            assert_eq!(saved.command_line, expected);
+        }
+
+        for line in [
+            "send-message",
+            "send-message other job notify",
+            "send-message signal job",
+            "send-message signal job/ notify",
+            "send-message signal job 'not one name'",
+            "send-message signal job notify --input-json",
+            "send-message signal --input-json { fragment notify",
+            "send-message signal job notify --input-json {} fragment",
+            "send-message signal job notify --input-json null --input-json -",
+        ] {
+            assert_eq!(canonical(line), None, "{line}");
         }
     }
 
@@ -533,12 +638,6 @@ mod tests {
         let mut first = open(&home.0, uid).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "status legacy/bob\n");
         let mut second = open(&home.0, uid).unwrap();
-        let message = first
-            .save(HistoryItem::from_command_line(
-                r#"send-message signal sample-1 notify --input-json '"private-value"'"#,
-            ))
-            .unwrap();
-        assert!(message.id.is_none());
         for i in 0..CAPACITY {
             first
                 .save(HistoryItem::from_command_line(format!(
@@ -561,16 +660,20 @@ mod tests {
         second
             .save(HistoryItem::from_command_line("status new/bob"))
             .unwrap();
+        second
+            .save(HistoryItem::from_command_line(
+                r#"send-message signal sample-1 notify --input-json '"private-value"'"#,
+            ))
+            .unwrap();
         drop(first);
         drop(second);
 
         let reopened = open(&home.0, uid).unwrap();
         assert_eq!(reopened.count_all().unwrap(), CAPACITY as i64);
         let contents = fs::read_to_string(&path).unwrap();
-        assert!(contents.starts_with("run greet --id old-1\n"));
-        assert!(contents.ends_with("status new/bob\n"));
+        assert!(contents.starts_with("run greet --id old-2\n"));
+        assert!(contents.ends_with("status new/bob\nsend-message signal sample-1 notify\n"));
         assert!(!contents.contains("private-value"));
-        assert!(!contents.contains("send-message"));
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
         drop(reopened);
 

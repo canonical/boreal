@@ -114,8 +114,9 @@ result. A failed follow does not undo a successful submission.
 In a deployed lab, `~/boreal.history` keeps up to 2,000 interactive command
 selectors, not workflow inputs or scripted invocations. Up Arrow can recall
 an exact `run` line (up to 16 KiB) during the same session. After reconnecting,
-only the selectors remain. `send-message` commands are not saved to Boreal
-history.
+only the selectors remain. For `send-message`, history saves the message kind,
+workflow selector, and handler name. The `--input-json` argument is never
+saved, even within the same session. Re-enter any payload before resending.
 
 Never put secrets in workflow inputs, results, or messages, including message
 responses. Temporal can retain workflow data, and command lines can be logged.

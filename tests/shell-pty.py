@@ -277,9 +277,18 @@ def main():
             os.write(master, b"send-message signal sample-1 notify --input-json '\"message-history-marker\"'\r")
             wait_for(b"send-message is unavailable in the standalone mock preview", err_arrow)
             disk_history = (tmp_path / "boreal.history").read_bytes()
-            assert disk_history.splitlines()[-1] == b"run greet"
+            assert disk_history.splitlines()[-2:] == [
+                b"run greet",
+                b"send-message signal sample-1 notify",
+            ]
             assert b"--input-json" not in disk_history
-            assert b"send-message" not in disk_history
+            assert b"message-history-marker" not in disk_history
+            os.write(master, b"\x1b[A")
+            recalled = wait_for(b"sample-1", b"notify")
+            assert b"--input-json" not in recalled
+            assert b"message-history-marker" not in recalled
+            os.write(master, b"\x03")
+            wait_for(err_arrow, b"\x1b[6 q")
 
             # The launch form stays inline through resize, paste, and validation.
             form_id = b"--id: inline-confirmed"
