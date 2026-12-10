@@ -8,12 +8,13 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use serde::Deserialize;
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::{Child, Command},
     time::timeout,
 };
@@ -21,7 +22,7 @@ use tokio::{
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(55 * 60);
 const MAX_LIST_BYTES: usize = 512 * 1024;
-const MAX_DIAGNOSTIC_BYTES: u64 = 8 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 
 pub fn configured_https_proxy() -> io::Result<Option<String>> {
     env::var_os("BOREAL_EGRESS_PROXY")
@@ -48,6 +49,7 @@ fn https_proxy_url(value: &OsStr) -> io::Result<String> {
 pub struct Error {
     operation: Operation,
     kind: Kind,
+    progress: Option<Snapshot>,
 }
 
 impl Error {
@@ -75,7 +77,11 @@ impl fmt::Display for Error {
             }
             Kind::InvalidJson => f.write_str("invalid metadata"),
             Kind::InvalidListing => f.write_str("invalid directory listing"),
+        }?;
+        if let Some(last) = self.progress {
+            write!(f, "; last progress: {last}")?;
         }
+        Ok(())
     }
 }
 
@@ -101,6 +107,7 @@ impl Operation {
         Error {
             operation: self,
             kind,
+            progress: None,
         }
     }
 
@@ -130,6 +137,10 @@ enum Hint {
     Timeout,
     Tls,
     Authorization,
+    Interrupted,
+    Http,
+    TransferLimit,
+    LocalWrite,
 }
 
 impl Hint {
@@ -141,6 +152,10 @@ impl Hint {
             Self::Timeout => "network timeout (check vault egress)",
             Self::Tls => "TLS failure",
             Self::Authorization => "credential or remote permission failure",
+            Self::Interrupted => "interrupted transfer",
+            Self::Http => "HTTP server or proxy error",
+            Self::TransferLimit => "transfer limit reached",
+            Self::LocalWrite => "local write failure (check spool capacity and permissions)",
         }
     }
 
@@ -183,6 +198,36 @@ impl Hint {
                     "invalid_grant",
                 ],
             ),
+            (
+                Self::Interrupted,
+                &["unexpected eof", "connection reset by peer", "broken pipe"],
+            ),
+            (
+                Self::Http,
+                &[
+                    "404 not found",
+                    "416 requested range not satisfiable",
+                    "416 range not satisfiable",
+                    "429 too many requests",
+                    "500 internal server error",
+                    "502 bad gateway",
+                    "503 service unavailable",
+                    "504 gateway timeout",
+                ],
+            ),
+            (
+                Self::TransferLimit,
+                &["max transfer limit", "maximum transfer limit"],
+            ),
+            (
+                Self::LocalWrite,
+                &[
+                    "no space left on device",
+                    "disk quota exceeded",
+                    "read-only file system",
+                    "file too large",
+                ],
+            ),
         ]
         .into_iter()
         .find_map(|(hint, patterns)| {
@@ -206,6 +251,63 @@ pub struct Size {
     pub bytes: u64,
     #[serde(default)]
     pub sizeless: u64,
+}
+
+pub struct Progress {
+    total: u64,
+    latest: Mutex<Option<Snapshot>>,
+}
+
+impl Progress {
+    pub fn new(total: u64) -> Self {
+        Self {
+            total,
+            latest: Mutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        *self.latest.lock().expect("progress lock poisoned")
+    }
+
+    fn update(&self, sample: Sample) -> Snapshot {
+        let snapshot = Snapshot {
+            bytes: sample.bytes,
+            total: self.total,
+            rate: sample.speed as u64,
+        };
+        *self.latest.lock().expect("progress lock poisoned") = Some(snapshot);
+        snapshot
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Snapshot {
+    bytes: u64,
+    total: u64,
+    rate: u64,
+}
+
+impl fmt::Display for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{} B", self.bytes, self.total)?;
+        if let Some(percent) = (100 * u128::from(self.bytes)).checked_div(u128::from(self.total)) {
+            write!(f, " ({percent}%)")?;
+        }
+        write!(f, " at {} B/s", self.rate)
+    }
+}
+
+#[derive(Deserialize)]
+struct Sample {
+    bytes: u64,
+    speed: f64,
+}
+
+#[derive(Deserialize)]
+struct Log {
+    stats: Option<Sample>,
+    msg: Option<String>,
 }
 
 pub struct Rclone<'a> {
@@ -257,6 +359,7 @@ impl<'a> Rclone<'a> {
                 MAX_LIST_BYTES,
                 METADATA_TIMEOUT,
                 stop,
+                None,
             )
             .await?;
         let invalid = || operation.error(Kind::InvalidListing);
@@ -275,6 +378,7 @@ impl<'a> Rclone<'a> {
                 4096,
                 METADATA_TIMEOUT,
                 stop,
+                None,
             )
             .await?;
         operation.json(&output)
@@ -300,6 +404,7 @@ impl<'a> Rclone<'a> {
                 4096,
                 METADATA_TIMEOUT,
                 stop,
+                None,
             )
             .await?;
         operation.json::<Stat>(&output).map(|stat| stat.is_dir)
@@ -309,10 +414,10 @@ impl<'a> Rclone<'a> {
         &self,
         remote: &str,
         target: &Path,
-        max_bytes: u64,
+        progress: &Progress,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        let max_bytes = format!("{}B", max_bytes + 1);
+        let max_bytes = format!("{}B", progress.total + 1);
         self.run(
             Operation::CopyDirectory,
             [
@@ -320,6 +425,11 @@ impl<'a> Rclone<'a> {
                 "--disable-http2",
                 "--max-transfer",
                 &max_bytes,
+                "--use-json-log",
+                "--stats",
+                "10s",
+                "--stats-log-level",
+                "ERROR",
                 "--create-empty-src-dirs",
                 "--",
                 remote,
@@ -330,6 +440,7 @@ impl<'a> Rclone<'a> {
             0,
             TRANSFER_TIMEOUT,
             stop,
+            Some(progress),
         )
         .await
         .map(|_| ())
@@ -342,6 +453,7 @@ impl<'a> Rclone<'a> {
         limit: usize,
         deadline: Duration,
         stop: impl Future<Output = ()>,
+        progress: Option<&Progress>,
     ) -> Result<Vec<u8>, Error> {
         let start = Instant::now();
         let run_id = self.run_id;
@@ -370,7 +482,7 @@ impl<'a> Rclone<'a> {
                 let result = tokio::select! {
                     biased;
                     () = stop => Err(Kind::Cancelled),
-                    result = timeout(deadline, read_output(&mut child, limit)) => result.unwrap_or(Err(Kind::Timeout)),
+                    result = timeout(deadline, read_output(&mut child, limit, run_id, progress)) => result.unwrap_or(Err(Kind::Timeout)),
                 };
                 if result.is_err() {
                     // Reap before the caller releases the staged config and output guards.
@@ -380,12 +492,14 @@ impl<'a> Rclone<'a> {
             }
         };
         let elapsed = start.elapsed().as_millis();
-        match result.map_err(|kind| operation.error(kind)) {
+        match result {
             Ok(output) => {
                 eprintln!("workflow_run_id={run_id} rclone {label}: finished ({elapsed} ms)");
                 Ok(output)
             }
-            Err(error) => {
+            Err(kind) => {
+                let mut error = operation.error(kind);
+                error.progress = progress.and_then(Progress::snapshot);
                 eprintln!("workflow_run_id={run_id} {error} ({elapsed} ms)");
                 Err(error)
             }
@@ -407,10 +521,15 @@ fn directory_name(line: &str) -> Option<&str> {
         .then_some(name)
 }
 
-async fn read_output(child: &mut Child, limit: usize) -> Result<Vec<u8>, Kind> {
+async fn read_output(
+    child: &mut Child,
+    limit: usize,
+    run_id: &str,
+    progress: Option<&Progress>,
+) -> Result<Vec<u8>, Kind> {
     let stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let (output, diagnostic) = tokio::try_join!(
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (output, hint) = tokio::try_join!(
         async {
             let mut output = Vec::new();
             stdout
@@ -423,28 +542,57 @@ async fn read_output(child: &mut Child, limit: usize) -> Result<Vec<u8>, Kind> {
             }
             Ok(output)
         },
-        async {
-            let mut diagnostic = Vec::new();
-            (&mut stderr)
-                .take(MAX_DIAGNOSTIC_BYTES)
-                .read_to_end(&mut diagnostic)
-                .await
-                .map_err(|error| Kind::Read(error.kind()))?;
-            // Drain the remainder so even a noisy subprocess cannot block on stderr.
-            tokio::io::copy(&mut stderr, &mut tokio::io::sink())
-                .await
-                .map_err(|error| Kind::Read(error.kind()))?;
-            Ok(diagnostic)
-        },
+        read_diagnostics(stderr, run_id, progress),
     )?;
     let status = child
         .wait()
         .await
         .map_err(|error| Kind::Wait(error.kind()))?;
     if !status.success() {
-        return Err(Kind::Exit(status, Hint::classify(&diagnostic)));
+        return Err(Kind::Exit(status, hint));
     }
     Ok(output)
+}
+
+async fn read_diagnostics(
+    stderr: impl AsyncRead + Unpin,
+    run_id: &str,
+    progress: Option<&Progress>,
+) -> Result<Option<Hint>, Kind> {
+    let mut stderr = BufReader::new(stderr);
+    let mut line = Vec::with_capacity(MAX_LOG_LINE_BYTES + 1);
+    let mut discard = false;
+    let mut hint = None;
+    loop {
+        line.clear();
+        if (&mut stderr)
+            .take(MAX_LOG_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|error| Kind::Read(error.kind()))?
+            == 0
+        {
+            return Ok(hint);
+        }
+        // Drain oversized lines in bounded chunks without parsing a suffix as a new record.
+        let skip = discard || line.len() > MAX_LOG_LINE_BYTES;
+        discard = !line.ends_with(b"\n");
+        if skip {
+            continue;
+        }
+        if let Some(progress) = progress
+            && let Ok(log) = serde_json::from_slice::<Log>(&line)
+        {
+            if let Some(sample) = log.stats {
+                let snapshot = progress.update(sample);
+                eprintln!("workflow_run_id={run_id} rclone copy progress: {snapshot}");
+            } else if let Some(message) = log.msg {
+                hint = Hint::classify(message.as_bytes()).or(hint);
+            }
+        } else {
+            hint = Hint::classify(&line).or(hint);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -507,6 +655,10 @@ mod tests {
                 Some(Hint::Tls),
             ),
             ("HTTP 403 Forbidden", Some(Hint::Authorization)),
+            ("read: unexpected EOF", Some(Hint::Interrupted)),
+            ("GET: 502 Bad Gateway", Some(Hint::Http)),
+            ("max transfer limit reached", Some(Hint::TransferLimit)),
+            ("write: no space left on device", Some(Hint::LocalWrite)),
             (
                 "didn't find section in config file",
                 Some(Hint::RemoteConfig),
@@ -521,5 +673,27 @@ mod tests {
             assert!(rendered.starts_with("rclone lsd (list build directories): exit status: 1"));
             assert!(!rendered.contains("test.invalid") && !rendered.contains("PRIVATE"));
         }
+    }
+
+    #[tokio::test]
+    async fn test_progress_recovers_after_oversized_and_malformed_records() {
+        let progress = Progress::new(2048);
+        let mut input = br#"{"stats":{"bytes":1024,"speed":512.8,"totalBytes":1024}}
+"#
+        .to_vec();
+        input.resize(input.len() + MAX_LOG_LINE_BYTES + 1, b'x');
+        input.extend_from_slice(
+            br#"{"stats":{"bytes":9999,"speed":1}}
+{"stats":{"bytes":"invalid","speed":1}}
+{"msg":"remote file: unexpected EOF"}"#,
+        );
+        let hint = read_diagnostics(input.as_slice(), "test-run", Some(&progress))
+            .await
+            .unwrap();
+        assert_eq!(hint, Some(Hint::Interrupted));
+        assert_eq!(
+            progress.snapshot().unwrap().to_string(),
+            "1024/2048 B (50%) at 512 B/s"
+        );
     }
 }

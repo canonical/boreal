@@ -60,7 +60,7 @@ impl Vault {
         let config = self.stage_config()?;
         let directories = self
             .rclone(&config, &ctx)
-            .list_directories(root, cancel_with_heartbeat(&ctx))
+            .list_directories(root, cancel_with_heartbeat(&ctx, None))
             .await
             .map_err(rclone_failure)?;
         build_candidates(root, directories)
@@ -83,14 +83,14 @@ impl Vault {
         let config = self.stage_config()?;
         let rclone = self.rclone(&config, &ctx);
         if !rclone
-            .is_directory(source, cancel_with_heartbeat(&ctx))
+            .is_directory(source, cancel_with_heartbeat(&ctx, None))
             .await
             .map_err(rclone_failure)?
         {
             return Err(failure("source is not a build directory"));
         }
         let size = rclone
-            .size(source, cancel_with_heartbeat(&ctx))
+            .size(source, cancel_with_heartbeat(&ctx, None))
             .await
             .map_err(rclone_failure)?;
         if size.count == 0 || size.sizeless != 0 || size.bytes > MAX_BUILD_BYTES {
@@ -104,8 +104,14 @@ impl Vault {
         let target = stage
             .create_directory()
             .map_err(|_| failure("could not create build staging directory"))?;
+        let progress = rclone::Progress::new(size.bytes);
         rclone
-            .copy_directory(source, &target, size.bytes, cancel_with_heartbeat(&ctx))
+            .copy_directory(
+                source,
+                &target,
+                &progress,
+                cancel_with_heartbeat(&ctx, Some(&progress)),
+            )
             .await
             .map_err(rclone_failure)?;
         stage
@@ -159,13 +165,19 @@ fn build_candidates(
         .collect()
 }
 
-async fn cancel_with_heartbeat(ctx: &ActivityContext) {
+async fn cancel_with_heartbeat(ctx: &ActivityContext, progress: Option<&rclone::Progress>) {
     let mut ticks = tokio::time::interval(Duration::from_secs(3));
     loop {
         tokio::select! {
             biased;
             () = ctx.cancelled() => return,
-            _ = ticks.tick() => { let _ = ctx.record_heartbeat(()).await; }
+            _ = ticks.tick() => {
+                if let Some(snapshot) = progress.and_then(rclone::Progress::snapshot) {
+                    let _ = ctx.record_heartbeat(snapshot.to_string()).await;
+                } else {
+                    let _ = ctx.record_heartbeat(()).await;
+                }
+            }
         }
     }
 }

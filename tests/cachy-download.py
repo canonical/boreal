@@ -64,7 +64,8 @@ def run_fixture(root, packaged_vault, delegated):
     populate(root / "sutton" / OEM_A / "20261125-1200", {"a.iso": b"fixture A"})
     populate(root / "lyoncore" / BOOTSTRAP / "20261126-1000", {"a.iso": b"bootstrap fixture"})
     populate(root / "lyoncore/custom/build with spaces", {"a.iso": b"custom fixture"})
-    populate(root / "sutton/tests", {"cancel-build/hold.iso": b"fixture to interrupt",
+    populate(root / "sutton/tests", {"cancel-build/hold.iso": b"x" * (1024 * 1024),
+                                      "failed-build/hold.iso": b"x" * 1024,
                                      "partial-build/hold.iso": b"fixture for size mismatch",
                                      "invalid-name/build /a.iso": b"fixture with trailing space"})
 
@@ -74,7 +75,7 @@ def run_fixture(root, packaged_vault, delegated):
     address = f"127.0.0.1:{port}"
     tool_names = ["temporal", "unshare", "sh"]
     if packaged_vault is None:
-        tool_names.extend(["rclone", "sleep"])
+        tool_names.append("rclone")
     tools = {name: shutil.which(name) for name in tool_names}
     assert all(tools.values()), tools
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "temporal/target") / "debug"
@@ -95,6 +96,7 @@ for arg do
         copy) copy=yes ;;
         lsd) list=yes ;;
         {SUTTON}:tests/cancel-build) action=cancel ;;
+        {SUTTON}:tests/failed-build) action=failed ;;
         {SUTTON}:tests/partial-build) action=partial ;;
         {SUTTON}:tests/unreachable) action=unreachable ;;
     esac
@@ -107,8 +109,12 @@ if [ "$list:$action" = yes:unreachable ]; then
 fi
 case "$copy:$action" in
     yes:cancel)
+        exec {shlex.quote(tools['rclone'])} --bwlimit 32k "$@" ;;
+    yes:failed)
         printf partial > "$target/hold.iso"
-        exec {shlex.quote(tools['sleep'])} 60 ;;
+        printf '%s\\n' '{{"stats":{{"bytes":512,"speed":256}},"msg":"CACHY_TEST_PRIVATE"}}' >&2
+        printf '%s\\n' '{{"msg":"CACHY_TEST_PRIVATE: read: unexpected EOF"}}' >&2
+        exit 1 ;;
     yes:partial)
         printf partial > "$target/hold.iso"
         exit 0 ;;
@@ -281,11 +287,32 @@ exec {shlex.quote(tools['rclone'])} "$@"
                 workflow("image-download-direct", "partial", source=f"{SUTTON}:tests/partial-build")
                 err = cli("workflow", "result", "--workflow-id", "partial", check=False)
                 assert err.returncode != 0 and "does not match its file count and size" in err.stdout + err.stderr, err
+
+                workflow("image-download-direct", "failed", source=f"{SUTTON}:tests/failed-build")
+                err = cli("workflow", "result", "--workflow-id", "failed", check=False)
+                expected = "possible interrupted transfer; last progress: 512/1024 B (50%) at 256 B/s"
+                assert err.returncode != 0 and expected in err.stdout + err.stderr, err
+                assert "CACHY_TEST_PRIVATE" not in err.stdout + err.stderr
+
                 workflow("image-download-direct", "cancelled", source=f"{SUTTON}:tests/cancel-build")
-                wait_for(lambda: list(spool.glob(".transfer-*/build/hold.iso")))
+
+                def copy_progress():
+                    status = cli("workflow", "describe", "--workflow-id", "cancelled", "--output", "json")
+                    for activity in json.loads(status.stdout).get("pendingActivities", []):
+                        for sample in activity.get("heartbeatDetails", []):
+                            if isinstance(sample, str) and "/1048576 B (" in sample:
+                                return sample
+
+                progress = wait_for(copy_progress)
+                transferred = int(progress.split("/", 1)[0])
+                assert 0 < transferred < 1048576, progress
                 cli("workflow", "cancel", "--workflow-id", "cancelled")
                 err = cli("workflow", "result", "--workflow-id", "cancelled", check=False)
                 assert err.returncode != 0 and "cancel" in (err.stdout + err.stderr).lower(), err
+                vault_log = (root / "vault.log").read_text()
+                assert f"rclone copy progress: {progress}" in vault_log
+                assert expected in vault_log and "CACHY_TEST_PRIVATE" not in vault_log
+                assert "hold.iso" not in vault_log
             assert len(list(spool.iterdir())) == 2
             assert not list(spool.glob(".transfer-*")) and not list(runtime.iterdir())
 

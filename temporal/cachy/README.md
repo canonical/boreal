@@ -83,6 +83,12 @@ result choose-build
 - `discovering`: use `view` to see whether the worker is checking its cache or
   waiting for `cachy-list-builds` on the vault. If history only shows the
   activity being scheduled, check the vault journal for an `rclone` start.
+- Copying: open `view` on the workflow executing `cachy-download-build`. For
+  `ask`, find the `cachy-download-…` child workflow ID in the parent's `view`
+  and open `view <child-workflow-id>`. Its activity heartbeat shows bytes
+  transferred, the measured build size, percent, and transfer rate. Samples
+  arrive about every ten seconds. A full transfer still has to pass
+  verification and be published before `result` returns a receipt.
 - Failed: `result` shows the failure chain. An error about leading or trailing
   whitespace means the share returned an unsupported directory name. `lsd`
   preserves those spaces; they are not stripped from the remote path.
@@ -98,10 +104,11 @@ journalctl -u boreal-egress -u boreal-worker-sutton-vault -b --no-pager
 ```
 
 The vault journal identifies each `rclone` operation by workflow run ID and
-elapsed time. Failures report the stage, process exit status when available,
-and a fixed hint when recognized (for example, DNS or possible credential
-failure). It does not print the command arguments, config, or raw `rclone`
-stderr. For the `ask` workflow, the copy runs in a child with its own run ID.
+elapsed time. It prints the same progress samples during the copy. A copy
+failure includes the last sample, if available, and a fixed hint when
+recognized (for example, an interrupted transfer or a local write failure).
+The journal never prints filenames from the copy, command arguments, config,
+or raw `rclone` stderr. For `ask`, look for the child run ID in the journal.
 
 ## Vault deployment prerequisites
 
