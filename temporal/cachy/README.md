@@ -128,7 +128,10 @@ The lab does not ship credentials. Before running live downloads:
    provision a copy for each lab member or commit the config. The vault stages
    a copy for `rclone`; OAuth and config edits are not persisted.
 2. Plan spool capacity and retention. A build must contain files of known
-   size totaling at most 32 GiB; there is no total spool quota.
+   size totaling at most 32 GiB; there is no total spool quota. The `rclone`
+   traffic budget allows 10% above the measured size, capped at 512 MiB
+   of extra traffic (at least one byte). The staged tree must still match
+   the original byte total and file count before publication.
 
 ### Configure vault egress
 

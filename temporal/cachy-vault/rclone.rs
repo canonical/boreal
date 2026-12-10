@@ -21,6 +21,7 @@ use tokio::{
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(55 * 60);
+const MAX_TRANSFER_HEADROOM: u64 = 512 * 1024 * 1024;
 const MAX_LIST_BYTES: usize = 512 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 
@@ -417,7 +418,7 @@ impl<'a> Rclone<'a> {
         progress: &Progress,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        let max_bytes = format!("{}B", progress.total + 1);
+        let max_bytes = format!("{}B", transfer_budget(progress.total));
         self.run(
             Operation::CopyDirectory,
             [
@@ -505,6 +506,11 @@ impl<'a> Rclone<'a> {
             }
         }
     }
+}
+
+fn transfer_budget(bytes: u64) -> u64 {
+    // rclone caps cumulative traffic, not the size of the tree we publish.
+    bytes.saturating_add((bytes / 10).clamp(1, MAX_TRANSFER_HEADROOM))
 }
 
 fn directory_name(line: &str) -> Option<&str> {
@@ -598,6 +604,14 @@ async fn read_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_transfer_budget_allows_bounded_overhead() {
+        let gib = 1024 * 1024 * 1024;
+        for (size, budget) in [(0, 1), (1024, 1126), (32 * gib, 32 * gib + gib / 2)] {
+            assert_eq!(transfer_budget(size), budget);
+        }
+    }
 
     #[test]
     fn test_https_proxy_requires_an_explicit_local_listener() {

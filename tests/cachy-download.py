@@ -66,6 +66,8 @@ def run_fixture(root, packaged_vault, delegated):
     populate(root / "lyoncore/custom/build with spaces", {"a.iso": b"custom fixture"})
     populate(root / "sutton/tests", {"cancel-build/hold.iso": b"x" * (1024 * 1024),
                                       "failed-build/hold.iso": b"x" * 1024,
+                                      "within-budget/hold.iso": b"x" * 1050,
+                                      "over-budget/hold.iso": b"x" * 1200,
                                      "partial-build/hold.iso": b"fixture for size mismatch",
                                      "invalid-name/build /a.iso": b"fixture with trailing space"})
 
@@ -90,13 +92,15 @@ if [ "${{HTTPS_PROXY-}}" != "http://127.0.0.1:18080" ] ||
     printf 'unexpected rclone subprocess environment\\n' >&2
     exit 1
 fi
-copy= list= action=
+copy= list= measure= action=
 for arg do
     case "$arg" in
         copy) copy=yes ;;
         lsd) list=yes ;;
+        size) measure=yes ;;
         {SUTTON}:tests/cancel-build) action=cancel ;;
         {SUTTON}:tests/failed-build) action=failed ;;
+        {SUTTON}:tests/within-budget|{SUTTON}:tests/over-budget) action=grown ;;
         {SUTTON}:tests/partial-build) action=partial ;;
         {SUTTON}:tests/unreachable) action=unreachable ;;
     esac
@@ -106,6 +110,10 @@ if [ "$list:$action" = yes:unreachable ]; then
     printf 'CACHY_TEST_PRIVATE: dial tcp: network is unreachable\\n' >&2
     printf '%131072s' '' >&2
     exit 1
+fi
+if [ "$measure:$action" = yes:grown ]; then
+    printf '%s\\n' '{{"count":1,"bytes":1000}}'
+    exit 0
 fi
 case "$copy:$action" in
     yes:cancel)
@@ -287,6 +295,16 @@ exec {shlex.quote(tools['rclone'])} "$@"
                 workflow("image-download-direct", "partial", source=f"{SUTTON}:tests/partial-build")
                 err = cli("workflow", "result", "--workflow-id", "partial", check=False)
                 assert err.returncode != 0 and "does not match its file count and size" in err.stdout + err.stderr, err
+
+                # Both trees are larger than the preflight sample. Only the one within
+                # the traffic budget reaches verification, and neither may publish.
+                for job, expected in [
+                    ("within-budget", "does not match its file count and size"),
+                    ("over-budget", "exit status: 8; possible transfer limit reached"),
+                ]:
+                    workflow("image-download-direct", job, source=f"{SUTTON}:tests/{job}")
+                    err = cli("workflow", "result", "--workflow-id", job, check=False)
+                    assert err.returncode != 0 and expected in err.stdout + err.stderr, err
 
                 workflow("image-download-direct", "failed", source=f"{SUTTON}:tests/failed-build")
                 err = cli("workflow", "result", "--workflow-id", "failed", check=False)
