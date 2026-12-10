@@ -24,7 +24,7 @@ required-features = ["user-shell"]
 
 [features]
 default = ["user-shell"]
-user-shell = ["dep:uuid"]
+user-shell = ["dep:unicode-segmentation", "dep:unicode-width", "dep:uuid"]
 
 [dependencies]
 boreal-common = { path = "../common" }
@@ -34,4 +34,6 @@ crossterm = "0.29"
 nu-ansi-term = "0.50"
 reedline = "0.49"
 shlex = "1.3"
+unicode-segmentation = { version = "1", optional = true }
+unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }

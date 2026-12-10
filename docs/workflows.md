@@ -49,6 +49,17 @@ append `/bob` to its ID, as in `result job-42/bob`. The final slash separates
 the owner, so if an ID contains a slash, always append the owner explicitly:
 `result suite/job-42/alice` looks up the ID `suite/job-42` in Alice's account.
 
+### Navigate the live view
+
+In `view`, long Steps & IO text and live event summaries wrap to fit the
+terminal. Press Tab to switch panes, or `1` for Steps & IO and `2` for the event
+log. Scroll the active pane with Up/Down (or `k`/`j`) and Page Up/Page Down. Use
+Home (`g`) to jump to the top or End (`G`) to jump to the bottom.
+
+The event log follows new events by default. Scrolling it pauses follow;
+press End (`G`) to jump to the latest event and resume, or `f` to toggle follow.
+Press `r` to refresh or `q`/Esc to return to the shell without affecting the run.
+
 ## Send a message to a workflow
 
 Use the workflow's Temporal signal, query, or update handler by name. For
