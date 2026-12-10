@@ -255,12 +255,12 @@ pub struct Size {
 }
 
 pub struct Progress {
-    total: u64,
+    total: Size,
     latest: Mutex<Option<Snapshot>>,
 }
 
 impl Progress {
-    pub fn new(total: u64) -> Self {
+    pub fn new(total: Size) -> Self {
         Self {
             total,
             latest: Mutex::new(None),
@@ -274,6 +274,7 @@ impl Progress {
     fn update(&self, sample: Sample) -> Snapshot {
         let snapshot = Snapshot {
             bytes: sample.bytes,
+            files: sample.transfers,
             total: self.total,
             rate: sample.speed as u64,
         };
@@ -285,17 +286,46 @@ impl Progress {
 #[derive(Clone, Copy, Debug)]
 pub struct Snapshot {
     bytes: u64,
-    total: u64,
+    files: u64,
+    total: Size,
     rate: u64,
 }
 
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{} B", self.bytes, self.total)?;
-        if let Some(percent) = (100 * u128::from(self.bytes)).checked_div(u128::from(self.total)) {
-            write!(f, " ({percent}%)")?;
+        write!(f, "{} / {}", Bytes(self.bytes), Bytes(self.total.bytes))?;
+        if self.total.bytes != 0 {
+            let percent = 100.0 * self.bytes as f64 / self.total.bytes as f64;
+            write!(f, " ({percent:.1}%)")?;
         }
-        write!(f, " at {} B/s", self.rate)
+        write!(
+            f,
+            " · {}/{} files · {}/s",
+            self.files,
+            self.total.count,
+            Bytes(self.rate)
+        )
+    }
+}
+
+struct Bytes(u64);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (divisor, suffix) in [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")] {
+            if self.0 >= divisor {
+                let amount = self.0 as f64 / divisor as f64;
+                let decimals = if amount >= 100.0 {
+                    0
+                } else if amount >= 10.0 {
+                    1
+                } else {
+                    2
+                };
+                return write!(f, "{amount:.decimals$} {suffix}");
+            }
+        }
+        write!(f, "{} B", self.0)
     }
 }
 
@@ -303,6 +333,7 @@ impl fmt::Display for Snapshot {
 struct Sample {
     bytes: u64,
     speed: f64,
+    transfers: u64,
 }
 
 #[derive(Deserialize)]
@@ -418,7 +449,7 @@ impl<'a> Rclone<'a> {
         progress: &Progress,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        let max_bytes = format!("{}B", transfer_budget(progress.total));
+        let max_bytes = format!("{}B", transfer_budget(progress.total.bytes));
         self.run(
             Operation::CopyDirectory,
             [
@@ -691,14 +722,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_progress_recovers_after_oversized_and_malformed_records() {
-        let progress = Progress::new(2048);
-        let mut input = br#"{"stats":{"bytes":1024,"speed":512.8,"totalBytes":1024}}
+        let progress = Progress::new(Size {
+            count: 6,
+            bytes: 6_810_940_675,
+            sizeless: 0,
+        });
+        let mut input = br#"{"stats":{"bytes":203054339,"speed":5931192,"transfers":2,"totalBytes":1024,"totalTransfers":3}}
 "#
         .to_vec();
         input.resize(input.len() + MAX_LOG_LINE_BYTES + 1, b'x');
         input.extend_from_slice(
-            br#"{"stats":{"bytes":9999,"speed":1}}
-{"stats":{"bytes":"invalid","speed":1}}
+            br#"{"stats":{"bytes":9999,"speed":1,"transfers":1}}
+{"stats":{"bytes":"invalid","speed":1,"transfers":3}}
 {"msg":"remote file: unexpected EOF"}"#,
         );
         let hint = read_diagnostics(input.as_slice(), "test-run", Some(&progress))
@@ -707,7 +742,22 @@ mod tests {
         assert_eq!(hint, Some(Hint::Interrupted));
         assert_eq!(
             progress.snapshot().unwrap().to_string(),
-            "1024/2048 B (50%) at 512 B/s"
+            "203 MB / 6.81 GB (3.0%) · 2/6 files · 5.93 MB/s"
         );
+    }
+
+    #[test]
+    fn test_zero_byte_build_reports_file_progress_without_a_percentage() {
+        let total = Size {
+            count: 2,
+            bytes: 0,
+            sizeless: 0,
+        };
+        let progress = Progress::new(total).update(Sample {
+            bytes: 0,
+            speed: 0.0,
+            transfers: 1,
+        });
+        assert_eq!(progress.to_string(), "0 B / 0 B · 1/2 files · 0 B/s");
     }
 }

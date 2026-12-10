@@ -104,7 +104,7 @@ impl Vault {
         let target = stage
             .create_directory()
             .map_err(|_| failure("could not create build staging directory"))?;
-        let progress = rclone::Progress::new(size.bytes);
+        let progress = rclone::Progress::new(size);
         rclone
             .copy_directory(
                 source,

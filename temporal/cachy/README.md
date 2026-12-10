@@ -86,8 +86,9 @@ result choose-build
 - Copying: open `view` on the workflow executing `cachy-download-build`. For
   `ask`, find the `cachy-download-…` child workflow ID in the parent's `view`
   and open `view <child-workflow-id>`. Its activity heartbeat shows bytes
-  transferred, the measured build size, percent, and transfer rate. Samples
-  arrive about every ten seconds. A full transfer still has to pass
+  transferred against the measured build size, completed files, and transfer
+  rate, for example `203 MB / 6.81 GB (3.0%) · 2/6 files · 5.93 MB/s`.
+  Samples arrive about every ten seconds. A full transfer still has to pass
   verification and be published before `result` returns a receipt.
 - Failed: `result` shows the failure chain. An error about leading or trailing
   whitespace means the share returned an unsupported directory name. `lsd`

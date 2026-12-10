@@ -65,6 +65,7 @@ def run_fixture(root, packaged_vault, delegated):
     populate(root / "lyoncore" / BOOTSTRAP / "20261126-1000", {"a.iso": b"bootstrap fixture"})
     populate(root / "lyoncore/custom/build with spaces", {"a.iso": b"custom fixture"})
     populate(root / "sutton/tests", {"cancel-build/hold.iso": b"x" * (1024 * 1024),
+                                      "cancel-build/done.txt": b"",
                                       "failed-build/hold.iso": b"x" * 1024,
                                       "within-budget/hold.iso": b"x" * 1050,
                                       "over-budget/hold.iso": b"x" * 1200,
@@ -120,7 +121,7 @@ case "$copy:$action" in
         exec {shlex.quote(tools['rclone'])} --bwlimit 32k "$@" ;;
     yes:failed)
         printf partial > "$target/hold.iso"
-        printf '%s\\n' '{{"stats":{{"bytes":512,"speed":256}},"msg":"CACHY_TEST_PRIVATE"}}' >&2
+        printf '%s\\n' '{{"stats":{{"bytes":512,"speed":256,"transfers":0}},"msg":"CACHY_TEST_PRIVATE"}}' >&2
         printf '%s\\n' '{{"msg":"CACHY_TEST_PRIVATE: read: unexpected EOF"}}' >&2
         exit 1 ;;
     yes:partial)
@@ -308,7 +309,7 @@ exec {shlex.quote(tools['rclone'])} "$@"
 
                 workflow("image-download-direct", "failed", source=f"{SUTTON}:tests/failed-build")
                 err = cli("workflow", "result", "--workflow-id", "failed", check=False)
-                expected = "possible interrupted transfer; last progress: 512/1024 B (50%) at 256 B/s"
+                expected = "possible interrupted transfer; last progress: 512 B / 1.02 KB (50.0%) · 0/1 files · 256 B/s"
                 assert err.returncode != 0 and expected in err.stdout + err.stderr, err
                 assert "CACHY_TEST_PRIVATE" not in err.stdout + err.stderr
 
@@ -318,12 +319,12 @@ exec {shlex.quote(tools['rclone'])} "$@"
                     status = cli("workflow", "describe", "--workflow-id", "cancelled", "--output", "json")
                     for activity in json.loads(status.stdout).get("pendingActivities", []):
                         for sample in activity.get("heartbeatDetails", []):
-                            if isinstance(sample, str) and "/1048576 B (" in sample:
+                            if isinstance(sample, str) and "/ 1.05 MB (" in sample and " · 1/2 files · " in sample:
                                 return sample
 
                 progress = wait_for(copy_progress)
-                transferred = int(progress.split("/", 1)[0])
-                assert 0 < transferred < 1048576, progress
+                percent = float(progress.partition(" (")[2].split("%)", 1)[0])
+                assert 0 < percent < 100, progress
                 cli("workflow", "cancel", "--workflow-id", "cancelled")
                 err = cli("workflow", "result", "--workflow-id", "cancelled", check=False)
                 assert err.returncode != 0 and "cancel" in (err.stdout + err.stderr).lower(), err
