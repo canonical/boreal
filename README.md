@@ -56,6 +56,11 @@ run image-flash/sutton --workflow direct --input-json '{"image_ref":"fixture-iso
 
 The flash worker does not accept references to downloads in the vault's spool.
 
+## Store artifact records
+
+New workers can use the [artifact-store crate](temporal/artifact-store/README.md)
+for durable, worker-local records with explicit count-based retention.
+
 ## Run locally
 
 For download and flash verification, follow the

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "artifact-store",
   "cachy",
   "cachy-vault",
   "image-download",
