@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 use crate::{ArtifactKey, Error, InsertOutcome, NewRecord, PruneReport, RawRecord, Retention};
 
-const APPLICATION_ID: i32 = i32::from_be_bytes(*b"BRAS");
+const APPLICATION_ID: i32 = i32::from_be_bytes(*b"BACK");
 const SCHEMA_VERSION: u32 = 1;
 
 pub mod backends {
