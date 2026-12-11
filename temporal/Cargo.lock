@@ -941,6 +941,7 @@ dependencies = [
 name = "image-download"
 version = "0.1.0"
 dependencies = [
+ "artifact-store",
  "boreal-sdk",
  "cachy",
  "futures",
@@ -949,6 +950,7 @@ dependencies = [
  "temporalio-macros",
  "temporalio-sdk",
  "temporalio-workflow",
+ "tokio",
 ]
 
 [[package]]

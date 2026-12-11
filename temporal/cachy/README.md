@@ -50,10 +50,18 @@ directly:
 run image-download/sutton --workflow direct --input-json '{"source":"oem-share.sutton:releases/resolute/sutton-resolute-oem-26.04b/20261127-1458"}'
 ```
 
-The ordinary worker caches directory listings for 60 seconds by resolved
-browse root, with one slot per preset and one for other custom roots. Cache
-reads do not require the vault. Only a stale or missing snapshot requests a
-fresh listing. `direct` does not browse or resolve a `latest` marker.
+New `ask` runs always list the share live through the vault. Before offering
+candidates, the ordinary worker records each discovered build in
+`$STATE_DIRECTORY/builds.sqlite3` using the [artifact store](../artifact-store/README.md).
+The full normalized source path is the key, so browsing the same root by preset
+or custom path does not create duplicates. Candidate IDs are local to the run
+and are not stored. Catalog records are not a fallback for an unavailable
+share, do not expire, and are not pruned automatically. They do not retain the
+build contents. `direct` does not browse, write catalog records, or resolve a
+`latest` marker.
+
+Older `ask` histories continue to use their original snapshot activities for
+replay. New runs neither read nor import the old `build-*.json` files.
 
 Both modes return `{directory_ref, source, bytes}`. The vault copies the entire
 build tree, including manifests, checksums, and empty subdirectories supported
@@ -80,9 +88,9 @@ result choose-build
 
 - `waiting`: discovery succeeded. Signal `select-image` with an ID from this
   run's candidates to start the copy. A run with no selection expires.
-- `discovering`: use `view` to see whether the worker is checking its cache or
-  waiting for `cachy-list-builds` on the vault. If history only shows the
-  activity being scheduled, check the vault journal for an `rclone` start.
+- `discovering`: use `view` to see whether `cachy-list-builds` is waiting on the
+  vault or `cachy-record-builds` is writing to the local catalog. If the listing
+  activity is only scheduled, check the vault journal for an `rclone` start.
 - Copying: open `view` on the workflow executing `cachy-download-build`. For
   `ask`, find the `cachy-download-…` child workflow ID in the parent's `view`
   and open `view <child-workflow-id>`. Its activity heartbeat shows bytes
@@ -117,7 +125,7 @@ or raw `rclone` stderr. For `ask`, look for the child run ID in the journal.
 on `chopstick` and in the Beijing VM. The vault enables `read-secrets`; only
 `image-download` may invoke `cachy-list-builds` and `cachy-download-build`.
 The vault package supplies `rclone`. Boreal supplies
-private systemd directories for the candidate cache, staged configs, and the
+private systemd directories for the build catalog, staged configs, and the
 spool.
 
 The lab does not ship credentials. Before running live downloads:

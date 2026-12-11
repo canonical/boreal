@@ -23,6 +23,8 @@ use cachy::{
     directory,
 };
 
+use crate::catalog::Catalog;
+
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn options(task_queue: &str, seconds: u64) -> Result<ActivityOptions, WorkflowTermination> {
@@ -206,8 +208,8 @@ impl ImageDownload {
     }
 }
 
-fn cache_options() -> ActivityOptions {
-    ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(5))
+fn local_options(seconds: u64) -> ActivityOptions {
+    ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(seconds))
         .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
         .build()
 }
@@ -220,28 +222,60 @@ async fn directory_candidates(
         .source
         .root()
         .ok_or_else(|| rejected("invalid OEM browse root"))?;
+    if !ctx.patched("image-download-build-catalog-v1") {
+        return legacy_directory_candidates(ctx, input, root).await;
+    }
+
+    let candidates = list_builds(ctx, input).await?;
+    if !candidates.is_empty() {
+        ctx.execute_activity(
+            Catalog::record_builds,
+            candidates
+                .iter()
+                .map(|candidate| candidate.source.clone())
+                .collect::<Vec<_>>(),
+            local_options(30),
+        )
+        .await
+        .map_err(activity_failure)?;
+    }
+    Ok(candidates)
+}
+
+async fn list_builds(
+    ctx: &WorkflowContext<ImageDownload>,
+    input: &directory::Browse,
+) -> WorkflowResult<Vec<directory::Candidate>> {
+    ctx.execute_activity(
+        directory::Activities::list_builds,
+        input.clone(),
+        options(ctx.task_queue(), 90)?,
+    )
+    .await
+    .map_err(activity_failure)
+}
+
+// Keep the pre-catalog activity sequence for histories without the patch marker.
+async fn legacy_directory_candidates(
+    ctx: &WorkflowContext<ImageDownload>,
+    input: &directory::Browse,
+    root: &str,
+) -> WorkflowResult<Vec<directory::Candidate>> {
     match ctx
-        .execute_activity(Cache::lookup_directories, root.to_owned(), cache_options())
+        .execute_activity(Cache::lookup_directories, root.to_owned(), local_options(5))
         .await
         .map_err(activity_failure)?
     {
         DirectoryLookup::Fresh { candidates } => Ok(candidates),
         DirectoryLookup::Missing | DirectoryLookup::Stale => {
-            let candidates = ctx
-                .execute_activity(
-                    directory::Activities::list_builds,
-                    input.clone(),
-                    options(ctx.task_queue(), 90)?,
-                )
-                .await
-                .map_err(activity_failure)?;
+            let candidates = list_builds(ctx, input).await?;
             ctx.execute_activity(
                 Cache::publish_directories,
                 DirectorySnapshot {
                     root: root.to_owned(),
                     candidates: candidates.clone(),
                 },
-                cache_options(),
+                local_options(5),
             )
             .await
             .map_err(activity_failure)?;

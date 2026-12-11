@@ -1,13 +1,14 @@
 """Exercise the image workflows with a disposable Temporal server and local share."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -34,8 +35,8 @@ def wait_for(predicate):
 
 def run_fixture(root, packaged_vault, delegated):
     execution_namespace = "cachy-caller" if delegated else NAMESPACE
-    home, runtime, spool, empty, cache = (root / name for name in ("home", "runtime", "spool", "empty", "cache"))
-    for path in (home, runtime, spool, empty, cache):
+    home, runtime, spool, empty, catalog = (root / name for name in ("home", "runtime", "spool", "empty", "catalog"))
+    for path in (home, runtime, spool, empty, catalog):
         path.mkdir(mode=0o700)
     passwd = root / "passwd"
     passwd.write_text(f"root:x:0:0:Cachy fixture:{home}:/bin/sh\n")
@@ -227,7 +228,7 @@ exec {shlex.quote(tools['rclone'])} "$@"
                     return state if state["status"] == "waiting" else None
                 return wait_for(status)
 
-            download_env = dict(env, STATE_DIRECTORY=str(cache))
+            download_env = dict(env, STATE_DIRECTORY=str(catalog))
             launch("download-worker", target / "image-download", "image-download", variables=download_env)
 
             scope = f"{SUTTON}:{OEM_B}"
@@ -248,11 +249,24 @@ exec {shlex.quote(tools['rclone'])} "$@"
             hidden = config.with_suffix(".hidden")
             config.rename(hidden)
             try:
-                workflow("image-download", "cached", source={"custom": scope + "/"})
-                assert waiting("cached")["candidates"] == ready["candidates"]
-                cli("workflow", "cancel", "--workflow-id", "cached")
+                workflow("image-download", "offline", source={"custom": scope + "/"})
+                err = cli("workflow", "result", "--workflow-id", "offline", check=False)
+                assert err.returncode != 0 and "could not read OEM share configuration" in err.stdout + err.stderr, err
             finally:
                 hidden.rename(config)
+
+            workflow("image-download", "browse-again", source={"custom": scope + "/"})
+            added = f"{scope}/20261126-1000"
+            assert waiting("browse-again")["candidates"] == [
+                {"id": index, "source": path} for index, path in enumerate([added, first, second], 1)
+            ]
+            database = (catalog / "builds.sqlite3").as_uri()
+            with closing(sqlite3.connect(f"{database}?mode=ro", uri=True)) as connection:
+                rows = connection.execute("SELECT key, payload FROM records ORDER BY key").fetchall()
+            assert [(key, json.loads(payload)) for key, payload in rows] == [
+                (path, {"source": path}) for path in [added, first, second]
+            ], rows
+            cli("workflow", "cancel", "--workflow-id", "browse-again")
 
             for job, preset, expected in [
                 ("oem-a", "oem-26.04a", f"{SUTTON}:{OEM_A}/20261125-1200"),
