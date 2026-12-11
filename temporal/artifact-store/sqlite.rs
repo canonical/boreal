@@ -1,7 +1,6 @@
-//! Durable local backend. Use a database file in a private, worker-owned directory.
+//! Local SQLite backend for durable files or isolated in-memory databases.
 
 use std::{
-    path::Path,
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
@@ -13,25 +12,90 @@ use crate::{ArtifactKey, Error, InsertOutcome, NewRecord, PruneReport, RawRecord
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"BRAS");
 const SCHEMA_VERSION: u32 = 1;
 
+pub mod backends {
+    use std::{
+        fs,
+        path::{self, Path, PathBuf},
+    };
+
+    use crate::Error;
+
+    /// A fresh, private database for the lifetime of the opened backend.
+    pub struct Memory;
+
+    /// A database file in an existing, trusted directory.
+    pub struct File(PathBuf);
+
+    impl File {
+        /// Resolve the parent directory without following a symlink at the file itself.
+        pub fn new(path: impl AsRef<Path>) -> Result<Self, Error> {
+            let path = path.as_ref();
+            let bytes = path.as_os_str().as_encoded_bytes();
+            let last = bytes
+                .rsplit(|byte| path::is_separator(char::from(*byte)))
+                .next();
+            if matches!(last, None | Some(b"" | b"." | b".."))
+                || bytes.contains(&0)
+                || bytes == b":memory:"
+                || bytes.starts_with(b"file:")
+            {
+                return Err(Error::InvalidDatabasePath);
+            }
+            let name = path.file_name().ok_or(Error::InvalidDatabasePath)?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            // systemd's DynamicUser state directory is exposed through a symlink.
+            let parent = fs::canonicalize(parent).map_err(Error::DatabaseDirectory)?;
+            if !fs::metadata(&parent)
+                .map_err(Error::DatabaseDirectory)?
+                .is_dir()
+            {
+                return Err(Error::InvalidDatabasePath);
+            }
+            Ok(Self(parent.join(name)))
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    pub enum Target {
+        Memory,
+        File(File),
+    }
+
+    impl From<Memory> for Target {
+        fn from(_: Memory) -> Self {
+            Self::Memory
+        }
+    }
+
+    impl From<File> for Target {
+        fn from(file: File) -> Self {
+            Self::File(file)
+        }
+    }
+}
+
 pub struct Backend {
     connection: Mutex<Connection>,
 }
 
 impl Backend {
-    /// Open or initialize a database. The parent directory must already exist.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref();
-        let name = path.as_os_str().as_encoded_bytes();
-        // SQLite can interpret these as temporary databases or URI options.
-        if name.is_empty() || name == b":memory:" || name.starts_with(b"file:") {
-            return Err(Error::InvalidDatabasePath);
+    /// Open or initialize the selected database. A file error never falls back to memory.
+    pub fn open(target: impl Into<backends::Target>) -> Result<Self, Error> {
+        let mut connection = match target.into() {
+            backends::Target::Memory => Connection::open_in_memory(),
+            backends::Target::File(file) => Connection::open_with_flags(
+                file.path(),
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            ),
         }
-        let mut connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
         .map_err(backend_error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -192,7 +256,7 @@ mod tests {
     use std::{
         fs, io,
         num::NonZeroU32,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{
             Barrier,
             atomic::{AtomicU64, Ordering},
@@ -260,6 +324,10 @@ mod tests {
         }
     }
 
+    fn open_file(path: impl AsRef<Path>) -> Result<Backend, Error> {
+        Backend::open(backends::File::new(path)?)
+    }
+
     #[test]
     fn test_typed_lookup_after_reopen_and_conflicting_insert() {
         let scratch = Scratch::new();
@@ -268,7 +336,7 @@ mod tests {
             source: "fixture:build".into(),
         };
         {
-            let store = Store::new(Backend::open(scratch.database()).unwrap());
+            let store = Store::new(open_file(scratch.database()).unwrap());
             assert_eq!(store.get::<NightlyBuild>(&key).unwrap(), None);
             assert!(matches!(store.set_hold(&key, true), Err(Error::NotFound)));
             assert_eq!(
@@ -276,7 +344,7 @@ mod tests {
                 InsertOutcome::Inserted
             );
         }
-        let store = Store::new(Backend::open(scratch.database()).unwrap());
+        let store = Store::new(open_file(scratch.database()).unwrap());
         assert_eq!(
             store.get::<NightlyBuild>(&key).unwrap().as_ref(),
             Some(&record)
@@ -313,8 +381,7 @@ mod tests {
 
     #[test]
     fn test_prune_keeps_newest_unheld_records_and_preserves_holds() {
-        let scratch = Scratch::new();
-        let store = Store::new(Backend::open(scratch.database()).unwrap());
+        let store = Store::new(Backend::open(backends::Memory).unwrap());
         let keys =
             ["z-old", "y-held", "b-recent", "a-newest"].map(|id| ArtifactKey::new(id).unwrap());
         let [old, held, recent, newest] = &keys;
@@ -348,6 +415,19 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_targets_do_not_share_records() {
+        let key = ArtifactKey::new("build").unwrap();
+        let record = NightlyBuild {
+            source: "fixture:build".into(),
+        };
+        let store = Store::new(Backend::open(backends::Memory).unwrap());
+        store.insert(&key, &record, true).unwrap();
+        let separate = Store::new(Backend::open(backends::Memory).unwrap());
+        assert_eq!(separate.get::<NightlyBuild>(&key).unwrap(), None);
+        assert_eq!(store.get::<NightlyBuild>(&key).unwrap(), Some(record));
+    }
+
+    #[test]
     fn test_raw_records_and_concurrent_retry_across_connections() {
         let scratch = Scratch::new();
         let path = scratch.database();
@@ -356,7 +436,7 @@ mod tests {
         let payload = b"\x00\xff";
         let insert = || {
             ready.wait();
-            let backend = Backend::open(&path).unwrap();
+            let backend = open_file(&path).unwrap();
             crate::Backend::insert(
                 &backend,
                 &key,
@@ -375,7 +455,7 @@ mod tests {
         });
         assert_ne!(first, second);
 
-        let backend = Backend::open(&path).unwrap();
+        let backend = open_file(&path).unwrap();
         let record = crate::Backend::get(&backend, &key).unwrap().unwrap();
         assert_eq!(record.payload, payload);
         assert!(record.keep_forever);
@@ -389,7 +469,7 @@ mod tests {
     fn test_prune_observes_hold_committed_by_another_connection() {
         let scratch = Scratch::new();
         let path = scratch.database();
-        let store = Store::new(Backend::open(&path).unwrap());
+        let store = Store::new(open_file(&path).unwrap());
         let key = ArtifactKey::new("old").unwrap();
         let newest = ArtifactKey::new("new").unwrap();
         let record = NightlyBuild {
@@ -418,13 +498,55 @@ mod tests {
     }
 
     #[test]
-    fn test_rejects_non_file_database_names() {
-        for path in ["", ":memory:", "file:fixture?mode=memory"] {
+    fn test_file_target_validates_name_and_parent() {
+        for path in [
+            "",
+            ":memory:",
+            "file:fixture?mode=memory",
+            "catalog/",
+            "catalog/.",
+            "\0",
+        ] {
             assert!(matches!(
-                Backend::open(path),
+                backends::File::new(path),
                 Err(Error::InvalidDatabasePath)
             ));
         }
+        assert!(backends::File::new("artifacts.sqlite3").is_ok());
+
+        let scratch = Scratch::new();
+        let absent = scratch.0.join("absent");
+        assert!(matches!(
+            backends::File::new(absent.join("db.sqlite3")),
+            Err(Error::DatabaseDirectory(err)) if err.kind() == io::ErrorKind::NotFound
+        ));
+        fs::write(&absent, []).unwrap();
+        assert!(matches!(
+            backends::File::new(absent.join("db.sqlite3")),
+            Err(Error::InvalidDatabasePath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_target_resolves_parent_but_refuses_a_database_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let real_dir = scratch.0.join("private").join("catalog");
+        fs::create_dir_all(&real_dir).unwrap();
+        let state_directory = scratch.0.join("catalog");
+        symlink("private/catalog", &state_directory).unwrap();
+
+        let file_name = "builds.sqlite3";
+        drop(open_file(state_directory.join(file_name)).unwrap());
+        assert!(real_dir.join(file_name).is_file());
+
+        symlink(file_name, real_dir.join("alias.sqlite3")).unwrap();
+        assert!(matches!(
+            open_file(state_directory.join("alias.sqlite3")),
+            Err(Error::Backend(_))
+        ));
     }
 
     #[test]
@@ -436,19 +558,16 @@ mod tests {
             .execute("CREATE TABLE foreign_data (name TEXT)", [])
             .unwrap();
         assert!(matches!(
-            Backend::open(foreign),
+            open_file(foreign),
             Err(Error::IncompatibleDatabase)
         ));
 
         let path = scratch.database();
-        drop(Backend::open(&path).unwrap());
+        drop(open_file(&path).unwrap());
         Connection::open(&path)
             .unwrap()
             .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
-        assert!(matches!(
-            Backend::open(path),
-            Err(Error::IncompatibleDatabase)
-        ));
+        assert!(matches!(open_file(path), Err(Error::IncompatibleDatabase)));
     }
 }

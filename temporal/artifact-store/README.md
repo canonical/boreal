@@ -1,20 +1,23 @@
 # Artifact store
 
-`artifact-store` persists typed records in a worker-local SQLite file. It has no
-Temporal dependency. Use it from an Activity, not from workflow code: database
-operations block and their results depend on external state.
+`artifact-store` stores typed records in a worker-local SQLite database. Use a
+file for persistent records or a private in-memory database for temporary
+records. The crate has no Temporal dependency. Use it from an Activity, not
+from workflow code: database operations block and can depend on external state.
 
 ## Use it in a worker
 
 Add `artifact-store = { path = "../artifact-store" }` to the worker's dependencies.
 Enable `stateDirectory.enable` on the worker and open the database under
 `STATE_DIRECTORY` at runtime. The parent must be an existing private directory.
-Each worker replica has its own files; this is not a shared artifact service.
+The file target resolves its parent (including systemd's state-directory
+symlink) but SQLite refuses a symlink at the database file itself. Each worker
+replica has its own files; this is not a shared artifact service.
 
 ```rust
 use std::{num::NonZeroU32, path::Path};
 
-use artifact_store::{Artifact, ArtifactKey, Error, Retention, Store, sqlite};
+use artifact_store::{Artifact, ArtifactKey, Error, Retention, Store, sqlite::{self, backends}};
 use serde::{Deserialize, Serialize};
 
 struct Build(ArtifactKey);
@@ -41,7 +44,8 @@ impl Artifact for NightlyBuild {
 }
 
 fn record_build(state_dir: &Path) -> Result<Option<NightlyBuild>, Error> {
-    let store = Store::new(sqlite::Backend::open(state_dir.join("artifacts.sqlite3"))?);
+    let file = backends::File::new(state_dir.join("artifacts.sqlite3"))?;
+    let store = Store::new(sqlite::Backend::open(file)?);
     let key = Build::new("oem-26.04b", "20261112-1558")?;
     let record = NightlyBuild { source: "example:builds/20261112-1558".into() };
 
@@ -57,6 +61,10 @@ fn cleanup(store: &Store<sqlite::Backend>) -> Result<u64, Error> {
 
 Pass `false` to `insert` for ordinary retention. Use `store.set_hold(&key,
 false)` to release an existing hold, or `store.set_hold(&key, true)` to add one.
+
+For temporary records, `Store::new(sqlite::Backend::open(backends::Memory)?)`
+uses the same API. Each open creates an independent database, and its records
+disappear when the backend is dropped, including records marked `keep_forever`.
 
 ## Storage contract
 

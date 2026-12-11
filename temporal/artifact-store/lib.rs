@@ -1,6 +1,6 @@
 //! Durable, typed artifact records with explicit count-based retention.
 
-use std::{fmt, num::NonZeroU32};
+use std::{fmt, io, num::NonZeroU32};
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -69,6 +69,7 @@ pub struct RawRecord {
 pub enum Error {
     InvalidKey,
     InvalidDatabasePath,
+    DatabaseDirectory(io::Error),
     IncompatibleDatabase,
     Conflict,
     NotFound,
@@ -83,6 +84,9 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidKey => f.write_str("artifact key must be 1–1024 bytes with no controls"),
             Self::InvalidDatabasePath => f.write_str("artifact database requires a file path"),
+            Self::DatabaseDirectory(_) => {
+                f.write_str("could not resolve artifact database directory")
+            }
             Self::IncompatibleDatabase => f.write_str("incompatible artifact database"),
             Self::Conflict => f.write_str("artifact key already has a different record"),
             Self::NotFound => f.write_str("artifact not found"),
@@ -102,6 +106,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::DatabaseDirectory(err) => Some(err),
             Self::Encode(err) | Self::Decode(err) => Some(err),
             Self::Backend(err) => Some(err.as_ref()),
             _ => None,

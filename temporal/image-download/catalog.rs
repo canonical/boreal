@@ -36,7 +36,8 @@ impl Catalog {
             .map(PathBuf::from)
             .filter(|root| root.is_absolute())
             .ok_or_else(|| io::Error::other("build catalog requires STATE_DIRECTORY"))?;
-        let backend = sqlite::Backend::open(root.join(DATABASE))
+        let backend = sqlite::backends::File::new(root.join(DATABASE))
+            .and_then(sqlite::Backend::open)
             .map_err(|_| io::Error::other("could not open build catalog"))?;
         let store = Store::new(backend);
         builds.iter().try_for_each(|(key, build)| {

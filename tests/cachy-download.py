@@ -36,8 +36,11 @@ def wait_for(predicate):
 def run_fixture(root, packaged_vault, delegated):
     execution_namespace = "cachy-caller" if delegated else NAMESPACE
     home, runtime, spool, empty, catalog = (root / name for name in ("home", "runtime", "spool", "empty", "catalog"))
-    for path in (home, runtime, spool, empty, catalog):
+    private_catalog = root / "private" / "catalog"
+    for path in (home, runtime, spool, empty, private_catalog.parent, private_catalog):
         path.mkdir(mode=0o700)
+    # Match the state-directory alias that systemd gives a DynamicUser worker.
+    catalog.symlink_to(private_catalog.relative_to(root), target_is_directory=True)
     passwd = root / "passwd"
     passwd.write_text(f"root:x:0:0:Cachy fixture:{home}:/bin/sh\n")
     secrets = home / ".config/boreal/secrets"
