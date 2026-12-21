@@ -2,11 +2,21 @@ use boreal_sdk::schema;
 
 fn main() {
     if let Err(err) = schema::emit(&[
-        schema::Worker::new::<lab_worker::DemoInput>(
+        schema::Worker::from_exports(
             "greet",
-            "DemoWorkflow",
-            "Run durable greeting or child workflow",
-        ),
+            vec![
+                schema::Workflow::of::<lab_worker::DemoWorkflow>(
+                    "greet",
+                    "Run durable greeting or child workflow",
+                )
+                .with_input_candidates("name", "list-names"),
+                schema::Workflow::of::<lab_worker::ListNamesWorkflow>(
+                    "list-names",
+                    "List fixture names",
+                ),
+            ],
+        )
+        .with_default_workflow("greet"),
         schema::Worker::new::<lab_worker::DemoInput>(
             "count",
             "CountWorkflow",

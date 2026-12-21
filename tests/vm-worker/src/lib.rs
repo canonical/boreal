@@ -23,6 +23,40 @@ pub struct DemoInput {
     pub wait_seconds: u64,
 }
 
+#[workflow]
+#[derive(Default)]
+pub struct ListNamesWorkflow;
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct ListNamesInput {}
+
+#[derive(Deserialize, Serialize)]
+pub struct NameCandidate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    value: String,
+}
+
+#[workflow_methods]
+impl ListNamesWorkflow {
+    #[run]
+    pub async fn run(
+        _: &mut WorkflowContext<Self>,
+        _input: ListNamesInput,
+    ) -> WorkflowResult<Vec<NameCandidate>> {
+        Ok(vec![
+            NameCandidate {
+                label: None,
+                value: "Other fixture".into(),
+            },
+            NameCandidate {
+                label: Some("Build 42 — recovery".into()),
+                value: "  fixture-share:builds/recovery-42  ".into(),
+            },
+        ])
+    }
+}
+
 fn reject_invalid(input: &DemoInput) -> Result<(), WorkflowTermination> {
     input.validate().map_err(|err| {
         WorkflowTermination::failed_application(ApplicationFailure::new(std::io::Error::new(
@@ -223,6 +257,7 @@ pub fn greet_options(queue: String) -> worker::Result<WorkerOptions> {
         .register_activities(DemoActivities)
         .register_workflow::<ChildGreetingWorkflow>()?
         .register_workflow::<DemoWorkflow>()?
+        .register_workflow::<ListNamesWorkflow>()?
         .build())
 }
 

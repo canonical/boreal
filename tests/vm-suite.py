@@ -550,6 +550,39 @@ def test_workflow_messages() -> None:
     child_status = ssh("bob", "status", "delegated-suite-alice-greet")
     assert "owner:       bob" in child_status and "worker:      greet/alice" in child_status, child_status
 
+    # Real Temporal json/plain result, delegated to Alice's queue in Bob's
+    # namespace. A lookup does not submit the target or substitute its label.
+    bob = SshPtySession("bob")
+    fixture_id = "candidate-target"
+    try:
+        bob.wait_for(b"Boreal lab shell (bob)")
+        bob.send(f"run greet/alice --id {fixture_id}\r".encode())
+        bob.wait_for(b"Ctrl+F Browse candidates", wait_prompt=False)
+        bob.send(b"\x06")
+        bob.wait_for(b"Lookup provider: list-names", b"Enter to fetch candidates", wait_prompt=False)
+        bob.send(b"\r")
+        bob.wait_for(b"Other fixture", "Build 42 — recovery".encode(), wait_prompt=False)
+        ssh("bob", "status", fixture_id, error="not found|does not exist")
+        bob.send(b"recovery\r")
+        bob.wait_for(b"fixture-share:builds/recovery-42", b"Ctrl+F Browse candidates", wait_prompt=False)
+        bob.send(b"\r")
+        bob.wait_for(b"wait_seconds", wait_prompt=False)
+        bob.send(b"1\r")
+        bob.wait_for(b"Enter to start", wait_prompt=False)
+        ssh("bob", "status", fixture_id, error="not found|does not exist")
+        bob.send(b"\r")
+        bob.wait_for(b"started DemoWorkflow 'candidate-target' on greet/alice in bob")
+        for _ in range(30):
+            candidate_result = ssh("bob", "result", fixture_id)
+            if candidate_result.startswith("completed (run ID:"):
+                assert "Hello,   fixture-share:builds/recovery-42  !" in candidate_result, candidate_result
+                break
+            time.sleep(0.25)
+        else:
+            raise AssertionError(f"candidate target did not complete: {candidate_result}")
+    finally:
+        bob.close()
+
     snapshot = ("send-message", "query", workflow_id, "snapshot")
     assert json.loads(ssh("alice", *snapshot)) == initial
     assert json.loads(ssh("carol", "send-message", "query", target, "snapshot")) == initial
