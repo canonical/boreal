@@ -1,23 +1,32 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use boreal_common::catalog::{self, Catalog};
+use boreal_common::catalog::{self, Catalog, Package, Workflow};
 use boreal_common::input;
 use boreal_common::wire::{
-    ErrorCode, MessageKind, PromptSummary, Request, Response, ResultOutcome, RunInput,
-    UpdaterRequest, UpdaterResponse, WorkflowCounts, WorkflowDetail, WorkflowSummary, WorkflowView,
+    CandidateTarget, ErrorCode, MessageKind, PromptSummary, Request, Response, ResultOutcome,
+    RunInput, UpdaterRequest, UpdaterResponse, WorkflowCounts, WorkflowDetail, WorkflowSummary,
+    WorkflowView,
 };
 
 use crate::ledger::{self, Coordinator, Gate, TrackedKey};
 use crate::pg;
-use crate::temporal::{Backend, BackendError, CloseOutcome, RawExecution};
+use crate::temporal::{
+    Backend, BackendError, CANDIDATE_EXECUTION_TIMEOUT, CANDIDATE_RPC_TIMEOUT, CloseOutcome,
+    RawExecution, StartKind,
+};
+
+type UserError = (ErrorCode, String);
 
 pub struct Engine<B: Backend> {
     catalog: Catalog,
     coordinator: Arc<Coordinator>,
     backend: Arc<B>,
     updater_operations: tokio::sync::Mutex<()>,
+    // Not the drain ledger: only short-lived, acknowledged discovery starts
+    // qualify for the picker endpoint, and a broker restart revokes them.
+    lookups: Mutex<BTreeMap<TrackedKey, Instant>>,
 }
 
 fn require_run_owner(caller: &str, owner: &str) -> Result<(), (ErrorCode, String)> {
@@ -37,6 +46,7 @@ impl<B: Backend> Engine<B> {
             coordinator,
             backend,
             updater_operations: tokio::sync::Mutex::new(()),
+            lookups: Mutex::default(),
         }
     }
 
@@ -81,59 +91,99 @@ impl<B: Backend> Engine<B> {
                 input,
             } => {
                 catalog::validate_workflow_id(&id).map_err(map_catalog_err)?;
-                let (w, pkg) = self
-                    .catalog
-                    .worker_and_package(&owner, &worker)
-                    .map_err(map_catalog_err)?;
-                if !self.catalog.can_write(caller, &owner, w.name()) {
-                    return Err((
-                        ErrorCode::PermissionDenied,
-                        format!(
-                            "permission denied: '{caller}' lacks write access to '{worker}/{owner}'"
-                        ),
-                    ));
-                }
-                if !self.catalog.can_start(caller, &owner, w.name()) {
-                    return Err((
-                        ErrorCode::PermissionDenied,
-                        format!(
-                            "'{worker}/{owner}' is not enabled in the '{caller}' execution namespace"
-                        ),
-                    ));
-                }
+                let (task_queue, pkg) = self.authorize_start(caller, &owner, &worker)?;
                 let workflow = pkg.select(workflow.as_deref()).map_err(map_catalog_err)?;
                 let encoded = match input {
                     RunInput::Positional(args) => workflow.validate_and_encode(&args),
                     RunInput::Json(raw) => workflow.validate_json(&raw),
                 }
                 .map_err(map_catalog_err)?;
-                let task_queue = format!("{owner}-{}", w.name());
-                let seq = self
-                    .coordinator
-                    .begin_start(caller, &id)
-                    .map_err(map_ledger_err)?;
-                let start_res = self
-                    .backend
-                    .start_workflow(caller, &task_queue, workflow.workflow_type(), &id, &encoded)
-                    .await;
-                match start_res {
-                    Ok(run_id) => {
-                        self.coordinator
-                            .finish_start(seq, Some(run_id.clone()))
-                            .map_err(map_ledger_err)?;
-                        Ok(Response::Started {
-                            owner: caller.to_owned(),
-                            worker: execution_worker(caller, &owner, w.name()),
-                            workflow_type: workflow.workflow_type().to_owned(),
-                            workflow_id: id,
-                            run_id,
-                        })
-                    }
-                    Err(err) => {
-                        let _ = self.coordinator.finish_start(seq, None);
-                        Err(map_backend_err(err))
-                    }
+                let run_id = self
+                    .start_tracked(caller, &task_queue, workflow, &id, &encoded, StartKind::Run)
+                    .await?;
+                Ok(Response::Started {
+                    owner: caller.to_owned(),
+                    worker: execution_worker(caller, &owner, &worker),
+                    workflow_type: workflow.workflow_type().to_owned(),
+                    workflow_id: id,
+                    run_id,
+                })
+            }
+            Request::StartCandidates {
+                target,
+                target_id,
+                id,
+                input,
+            } => {
+                catalog::validate_workflow_id(&target_id).map_err(map_catalog_err)?;
+                catalog::validate_workflow_id(&id).map_err(map_catalog_err)?;
+                if id == target_id
+                    || !id
+                        .strip_prefix(boreal_common::wire::CANDIDATE_ID_PREFIX)
+                        .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+                {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        "lookup requires a fresh lookup ID distinct from the target ID".into(),
+                    ));
                 }
+                let (queue, provider) = self.candidate_provider(caller, &target)?;
+                let encoded = provider.validate_json(&input).map_err(map_catalog_err)?;
+                let run_id = self
+                    .start_tracked(
+                        caller,
+                        &queue,
+                        provider,
+                        &id,
+                        &encoded,
+                        StartKind::Candidates,
+                    )
+                    .await?;
+                let now = Instant::now();
+                let mut lookups = self.lookups.lock().unwrap();
+                lookups.retain(|_, expiry| *expiry > now);
+                lookups.insert(
+                    TrackedKey {
+                        namespace: caller.to_owned(),
+                        workflow_id: id,
+                        run_id: Some(run_id.clone()),
+                    },
+                    now + CANDIDATE_EXECUTION_TIMEOUT,
+                );
+                Ok(Response::CandidatesStarted { run_id })
+            }
+            Request::CandidateResult { target, id, run_id } => {
+                let (queue, provider) = self.candidate_provider(caller, &target)?;
+                let key = TrackedKey {
+                    namespace: caller.to_owned(),
+                    workflow_id: id,
+                    run_id: Some(run_id),
+                };
+                if !self
+                    .lookups
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .is_some_and(|expiry| *expiry > Instant::now())
+                {
+                    return Err((
+                        ErrorCode::NotFound,
+                        "no acknowledged lookup run (it may have expired or the broker restarted)"
+                            .into(),
+                    ));
+                }
+                let run_id = key.run_id.as_deref().expect("acknowledged lookup run");
+                tokio::time::timeout(
+                    CANDIDATE_RPC_TIMEOUT,
+                    self.candidate_result(caller, &queue, provider, &key.workflow_id, run_id),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err((
+                        ErrorCode::Unavailable,
+                        "lookup result request timed out".into(),
+                    ))
+                })
             }
             Request::List { owner } => {
                 self.catalog.require_user(&owner).map_err(map_catalog_err)?;
@@ -384,6 +434,173 @@ impl<B: Backend> Engine<B> {
                     outcome,
                 }))
             }
+        }
+    }
+
+    fn authorize_start(
+        &self,
+        caller: &str,
+        owner: &str,
+        worker: &str,
+    ) -> Result<(String, &Package), UserError> {
+        let (entry, package) = self
+            .catalog
+            .worker_and_package(owner, worker)
+            .map_err(map_catalog_err)?;
+        if !self.catalog.can_write(caller, owner, entry.name()) {
+            return Err((
+                ErrorCode::PermissionDenied,
+                format!("permission denied: '{caller}' lacks write access to '{worker}/{owner}'"),
+            ));
+        }
+        if !self.catalog.can_start(caller, owner, entry.name()) {
+            return Err((
+                ErrorCode::PermissionDenied,
+                format!("'{worker}/{owner}' is not enabled in the '{caller}' execution namespace"),
+            ));
+        }
+        Ok((format!("{owner}-{}", entry.name()), package))
+    }
+
+    fn candidate_provider(
+        &self,
+        caller: &str,
+        target: &CandidateTarget,
+    ) -> Result<(String, &Workflow), UserError> {
+        let (queue, package) = self.authorize_start(caller, &target.owner, &target.worker)?;
+        let workflow = package
+            .select(target.workflow.as_deref())
+            .map_err(map_catalog_err)?;
+        let (_, provider) = package.candidate_provider(workflow, &target.field).ok_or((
+            ErrorCode::InvalidArgument,
+            "selected workflow field has no candidate provider".into(),
+        ))?;
+        Ok((queue, provider))
+    }
+
+    async fn start_tracked(
+        &self,
+        caller: &str,
+        queue: &str,
+        workflow: &Workflow,
+        id: &str,
+        input: &str,
+        kind: StartKind,
+    ) -> Result<String, UserError> {
+        let seq = self
+            .coordinator
+            .begin_start(caller, id)
+            .map_err(map_ledger_err)?;
+        let start =
+            self.backend
+                .start_workflow(caller, queue, workflow.workflow_type(), id, input, kind);
+        let unknown = || {
+            (
+                ErrorCode::CandidateStartUnknown,
+                "lookup start was not acknowledged; it may still run".into(),
+            )
+        };
+        let result = if kind == StartKind::Candidates {
+            tokio::time::timeout(CANDIDATE_RPC_TIMEOUT, start)
+                .await
+                .unwrap_or_else(|_| Err(BackendError::Unavailable("lookup start timed out".into())))
+        } else {
+            start.await
+        };
+        match result {
+            Ok(run_id) => {
+                self.coordinator
+                    .finish_start(seq, Some(run_id.clone()))
+                    .map_err(|e| {
+                        if kind == StartKind::Candidates {
+                            eprintln!(
+                                "could not record acknowledged lookup {id} in {caller}: {}",
+                                e.detail()
+                            );
+                            unknown()
+                        } else {
+                            map_ledger_err(e)
+                        }
+                    })?;
+                Ok(run_id)
+            }
+            Err(error) => {
+                if let Err(e) = self.coordinator.finish_start(seq, None)
+                    && kind == StartKind::Candidates
+                {
+                    eprintln!(
+                        "could not record uncertain lookup {id} in {caller}: {}",
+                        e.detail()
+                    );
+                    return Err(unknown());
+                }
+                if kind == StartKind::Run {
+                    return Err(map_backend_err(error));
+                }
+                Err(match error {
+                    BackendError::AlreadyExists(_) => (
+                        ErrorCode::InvalidArgument,
+                        "lookup workflow ID already exists".into(),
+                    ),
+                    BackendError::InvalidArgument(_) | BackendError::NotFound(_) => (
+                        ErrorCode::InvalidArgument,
+                        "Temporal rejected the lookup start".into(),
+                    ),
+                    BackendError::Unavailable(_) | BackendError::Internal(_) => unknown(),
+                })
+            }
+        }
+    }
+
+    async fn candidate_result(
+        &self,
+        caller: &str,
+        queue: &str,
+        provider: &Workflow,
+        id: &str,
+        run_id: &str,
+    ) -> Result<Response, UserError> {
+        let exec = self
+            .backend
+            .describe_workflow(caller, id, Some(run_id))
+            .await
+            .map_err(|e| {
+                if matches!(e, BackendError::NotFound(_)) {
+                    (ErrorCode::NotFound, "lookup run not found".into())
+                } else {
+                    (
+                        ErrorCode::Unavailable,
+                        "could not describe lookup run".into(),
+                    )
+                }
+            })?;
+        if exec.workflow_id != id
+            || exec.run_id != run_id
+            || exec.task_queue != queue
+            || exec.workflow_type != provider.workflow_type()
+        {
+            return Err((
+                ErrorCode::PermissionDenied,
+                "lookup run does not match the candidate provider binding".into(),
+            ));
+        }
+        match exec.status {
+            status if status.is_open() => Ok(Response::CandidatesPending),
+            crate::temporal::ExecStatus::Completed => Ok(
+                match self
+                    .backend
+                    .fetch_candidates(caller, id, run_id)
+                    .await
+                    .map_err(map_backend_err)?
+                {
+                    Some(rows) => Response::Candidates(rows),
+                    None => Response::CandidatesPending,
+                },
+            ),
+            status => Err((
+                ErrorCode::InvalidArgument,
+                format!("lookup workflow {}", status.label()),
+            )),
         }
     }
 
@@ -864,6 +1081,9 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         runs: HashMap<(String, String), RawExecution>,
+        candidate_starts: Vec<(String, String, String, String)>,
+        candidate_reads: Vec<(String, String, String)>,
+        hang_candidate_start: bool,
         inspections: HashMap<(String, String), RawInspection>,
         messages: Vec<(MessageKind, String, String, Option<String>)>,
         descendants: HashMap<(String, String), Vec<TrackedKey>>,
@@ -883,9 +1103,18 @@ mod tests {
             task_queue: &'a str,
             workflow_type: &'a str,
             workflow_id: &'a str,
-            _json_payload: &'a str,
+            json_payload: &'a str,
+            kind: StartKind,
         ) -> BoxFuture<'a, String> {
             let mut guard = self.state.lock().unwrap();
+            if kind == StartKind::Candidates {
+                guard.candidate_starts.push((
+                    namespace.into(),
+                    task_queue.into(),
+                    workflow_type.into(),
+                    json_payload.into(),
+                ));
+            }
             let run_id = format!("run-{workflow_id}");
             guard.runs.insert(
                 (namespace.to_owned(), workflow_id.to_owned()),
@@ -901,7 +1130,11 @@ mod tests {
                     pending_children: Vec::new(),
                 },
             );
-            Box::pin(async move { Ok(run_id) })
+            if kind == StartKind::Candidates && guard.hang_candidate_start {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async move { Ok(run_id) })
+            }
         }
 
         fn describe_workflow<'a>(
@@ -941,6 +1174,26 @@ mod tests {
             _run_id: &'a str,
         ) -> BoxFuture<'a, CloseOutcome> {
             Box::pin(async { Ok(CloseOutcome::Completed("Hello, Alice!".into())) })
+        }
+
+        fn fetch_candidates<'a>(
+            &'a self,
+            namespace: &'a str,
+            workflow_id: &'a str,
+            run_id: &'a str,
+        ) -> BoxFuture<'a, Option<Vec<boreal_common::wire::CandidateRow>>> {
+            use boreal_common::wire::CandidateRow;
+            self.state.lock().unwrap().candidate_reads.push((
+                namespace.into(),
+                workflow_id.into(),
+                run_id.into(),
+            ));
+            Box::pin(async {
+                Ok(Some(vec![CandidateRow {
+                    label: None,
+                    value: "  exact  ".into(),
+                }]))
+            })
         }
 
         fn inspect_workflow<'a>(
@@ -1256,6 +1509,255 @@ workers:
             "user: carol\npermissions: {read: false, write: false}\n".into(),
         );
         Catalog::from_yaml(workers, &users).unwrap()
+    }
+
+    fn candidate_catalog() -> Catalog {
+        Catalog::from_yaml(
+            r#"
+tools:
+  workflows:
+    restore:
+      workflow: Restore
+      input_schema: |-
+        {"type":"object","required":["source"],"properties":{"source":{"type":"string"}}}
+      input_candidates:
+        field: source
+        provider: list-builds
+    list-builds:
+      workflow: ListBuilds
+      input_schema: |-
+        {"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}
+"#,
+            &BTreeMap::from([
+                (
+                    "alice".into(),
+                    r#"
+user: alice
+permissions: {read: false, write: false}
+workers:
+  tools:
+    package: tools
+    execution_namespaces: [bob]
+    permissions: {read: false, write: [bob, carol]}
+"#
+                    .into(),
+                ),
+                (
+                    "bob".into(),
+                    "user: bob\npermissions: {read: false, write: false}\n".into(),
+                ),
+                (
+                    "carol".into(),
+                    "user: carol\npermissions: {read: false, write: false}\n".into(),
+                ),
+                (
+                    "dan".into(),
+                    "user: dan\npermissions: {read: false, write: false}\n".into(),
+                ),
+            ]),
+        )
+        .unwrap()
+    }
+
+    const LOOKUP: &str = "boreal-lookup-00000000-0000-4000-8000-000000000001";
+
+    fn candidate_target() -> CandidateTarget {
+        CandidateTarget {
+            owner: "alice".into(),
+            worker: "tools".into(),
+            workflow: Some("restore".into()),
+            field: "source".into(),
+        }
+    }
+
+    fn candidate_start(field: &str, target_id: &str, input: &str) -> Request {
+        Request::StartCandidates {
+            target: CandidateTarget {
+                field: field.into(),
+                ..candidate_target()
+            },
+            id: LOOKUP.into(),
+            target_id: target_id.into(),
+            input: input.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_denials_do_not_start_a_provider_and_delegated_results_pin_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = Arc::new(Coordinator::open(dir.path(), false).unwrap());
+        let backend = Arc::new(MockBackend {
+            state: Mutex::default(),
+        });
+        let engine = Engine::new(candidate_catalog(), coord.clone(), backend.clone());
+        let start = || candidate_start("source", "target", r#"{"name":"fixture"}"#);
+
+        for (caller, request, want) in [
+            ("dan", start(), ErrorCode::PermissionDenied),
+            ("carol", start(), ErrorCode::PermissionDenied),
+            (
+                "bob",
+                candidate_start("wrong", "target", "{}"),
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "bob",
+                candidate_start("source", "target", "{}"),
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "bob",
+                candidate_start("source", LOOKUP, r#"{"name":"fixture"}"#),
+                ErrorCode::InvalidArgument,
+            ),
+        ] {
+            assert!(
+                matches!(engine.handle_user_request(caller, request).await, Response::Error { code, .. } if code == want),
+                "{caller} {want:?}"
+            );
+        }
+        coord.close_gate("update", "test").await.unwrap();
+        assert!(matches!(
+            engine.handle_user_request("bob", start()).await,
+            Response::Error {
+                code: ErrorCode::AdmissionClosed,
+                ..
+            }
+        ));
+        assert!(backend.state.lock().unwrap().runs.is_empty());
+        assert!(coord.tracked_runs_snapshot().is_empty());
+        coord.reopen_gate("update").unwrap();
+
+        let Response::CandidatesStarted { run_id } =
+            engine.handle_user_request("bob", start()).await
+        else {
+            panic!("lookup must start")
+        };
+        let result = |run: &str| Request::CandidateResult {
+            target: candidate_target(),
+            id: LOOKUP.into(),
+            run_id: run.into(),
+        };
+        assert_eq!(
+            coord.tracked_runs_snapshot(),
+            [TrackedKey {
+                namespace: "bob".into(),
+                workflow_id: LOOKUP.into(),
+                run_id: Some(run_id.clone())
+            }]
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().candidate_starts,
+            [(
+                "bob".into(),
+                "alice-tools".into(),
+                "ListBuilds".into(),
+                r#"{"name":"fixture"}"#.into()
+            )]
+        );
+        for (caller, run) in [("alice", run_id.as_str()), ("bob", "wrong-run")] {
+            assert!(matches!(
+                engine.handle_user_request(caller, result(run)).await,
+                Response::Error {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            engine.handle_user_request("bob", result(&run_id)).await,
+            Response::CandidatesPending
+        );
+        let update = |change: fn(&mut RawExecution)| {
+            change(
+                backend
+                    .state
+                    .lock()
+                    .unwrap()
+                    .runs
+                    .get_mut(&("bob".into(), LOOKUP.into()))
+                    .unwrap(),
+            )
+        };
+        update(|r| r.status = ExecStatus::ContinuedAsNew);
+        assert!(
+            matches!(engine.handle_user_request("bob", result(&run_id)).await, Response::Error { message, .. } if message.contains("continued_as_new"))
+        );
+        update(|r| r.status = ExecStatus::TimedOut);
+        assert!(
+            matches!(engine.handle_user_request("bob", result(&run_id)).await, Response::Error { message, .. } if message.contains("timed_out"))
+        );
+        update(|r| {
+            r.status = ExecStatus::Completed;
+            r.run_id = "replacement".into();
+        });
+        for change in [
+            (|_: &mut RawExecution| {}) as fn(&mut RawExecution),
+            |r| {
+                r.run_id = format!("run-{LOOKUP}");
+                r.task_queue = "other-tools".into();
+            },
+            |r| {
+                r.task_queue = "alice-tools".into();
+                r.workflow_type = "Restore".into();
+            },
+        ] {
+            update(change);
+            assert!(matches!(
+                engine.handle_user_request("bob", result(&run_id)).await,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ));
+        }
+        assert!(backend.state.lock().unwrap().candidate_reads.is_empty());
+        update(|r| r.workflow_type = "ListBuilds".into());
+        assert!(
+            matches!(engine.handle_user_request("bob", result(&run_id)).await, Response::Candidates(rows) if rows[0].value == "  exact  " && rows[0].label.is_none())
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().candidate_reads,
+            [("bob".into(), LOOKUP.into(), run_id.clone())]
+        );
+        let restarted = Engine::new(candidate_catalog(), coord, backend);
+        assert!(matches!(
+            restarted.handle_user_request("bob", result(&run_id)).await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn lookup_transport_timeout_keeps_uncertain_admission_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = Arc::new(Coordinator::open(dir.path(), false).unwrap());
+        let backend = Arc::new(MockBackend {
+            state: Mutex::default(),
+        });
+        backend.state.lock().unwrap().hang_candidate_start = true;
+        let engine = Engine::new(candidate_catalog(), coord, backend.clone());
+        let start = candidate_start("source", "target", r#"{"name":"fixture"}"#);
+        assert!(matches!(
+            engine.handle_user_request("bob", start).await,
+            Response::Error {
+                code: ErrorCode::CandidateStartUnknown,
+                ..
+            }
+        ));
+        assert_eq!(backend.state.lock().unwrap().candidate_starts.len(), 1);
+        drop(engine);
+        let reopened = Coordinator::open(dir.path(), false).unwrap();
+        assert_eq!(
+            reopened.tracked_runs_snapshot(),
+            [TrackedKey {
+                namespace: "bob".into(),
+                workflow_id: LOOKUP.into(),
+                run_id: None
+            }]
+        );
     }
 
     #[tokio::test]

@@ -100,6 +100,25 @@ over mutual TLS instead of a worker loopback listener. Their exact enrolled
 certificate selects the worker binding. This does not expose Temporal,
 PostgreSQL, or either broker Unix socket to the peripheral host.
 
+### Form candidate lookups
+
+`StartCandidates` is a dedicated authenticated shell request. The broker
+resolves the provider from the target field in the protected worker catalog;
+the client cannot choose a provider or execution namespace. The normal
+workflow-start write, execution-namespace, input validation, and durable drain
+checks apply. Discovery runs on the target worker's queue in the caller's
+namespace, with a 120-second execution timeout and ID conflict/reuse rejected.
+An uncertain submission remains tracked for drain and is not retried.
+
+`CandidateResult` is not a general result read. It is scoped to an
+acknowledged lookup in the caller's namespace, checks the exact run ID, queue,
+and provider type, and never follows a replacement or Continue-As-New.
+Acknowledgements for this endpoint expire after 120 seconds or on broker
+restart; this does not remove durable drain tracking. The broker validates
+the bounded inline result before forwarding rows, and returns no raw payload
+or provider failure details through this endpoint. Old brokers reject the
+additive requests; the shell does not fall back to ordinary `run`.
+
 ## SSH surface and user secrets
 
 OpenSSH disables root login, SFTP, TCP/Unix/agent/X11 forwarding, tunnels,

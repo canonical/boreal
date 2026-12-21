@@ -38,6 +38,11 @@ impl Worker {
 }
 
 impl Workflow {
+    /// Offers a same-worker exported provider when editing this required string field.
+    pub fn with_input_candidates(self, field: &'static str, provider: &'static str) -> Self {
+        Self(self.0.with_input_candidates(field, provider))
+    }
+
     /// Export the native Temporal workflow type under its own name.
     pub fn of_type<W>(description: &'static str) -> Self
     where
@@ -87,7 +92,10 @@ mod tests {
     #[workflow_methods]
     impl Greeting {
         #[run]
-        async fn run(_: &mut WorkflowContext<Self>, _input: String) -> WorkflowResult<()> {
+        async fn run(
+            _: &mut WorkflowContext<Self>,
+            _input: std::ops::Range<String>,
+        ) -> WorkflowResult<()> {
             Ok(())
         }
     }
@@ -120,7 +128,7 @@ mod tests {
         package = "example",
         default_workflow = "say_hello",
         workflows = {
-            export say_hello: Greeting => "Say hello",
+            export say_hello: Greeting => "Say hello" [input_candidates = ("start", "count-objects")],
             internal self::Child,
             export self::Counting => "Count objects",
         },
@@ -140,6 +148,10 @@ mod tests {
             yaml.contains("example:\n  default_workflow: \"say_hello\"\n  workflows:\n    say_hello:\n      workflow: \"Greeting\"")
         );
         assert!(yaml.contains("    count-objects:\n      workflow: \"count-objects\""));
+        assert!(yaml.contains(
+            "      input_candidates:\n        field: \"start\"\n        provider: \"count-objects\""
+        ));
+        assert_eq!(yaml.matches("input_candidates:").count(), 1);
         assert!(!yaml.contains("Child"));
     }
 

@@ -19,6 +19,7 @@ enum Exports {
 pub struct Workflow {
     alias: &'static str,
     input: Input,
+    input_candidates: Option<(&'static str, &'static str)>,
 }
 
 pub struct Input {
@@ -62,7 +63,16 @@ impl Worker {
 
 impl Workflow {
     pub fn new(alias: &'static str, input: Input) -> Self {
-        Self { alias, input }
+        Self {
+            alias,
+            input,
+            input_candidates: None,
+        }
+    }
+
+    pub fn with_input_candidates(mut self, field: &'static str, provider: &'static str) -> Self {
+        self.input_candidates = Some((field, provider));
+        self
     }
 }
 
@@ -94,7 +104,7 @@ pub fn render<'a>(workers: impl IntoIterator<Item = &'a Worker>) -> Result<Strin
             let _ = writeln!(out, "  default_workflow: \"{alias}\"");
         }
         match &worker.exports {
-            Exports::Legacy(input) => write_input(&mut out, worker.name, input, "  ")?,
+            Exports::Legacy(input) => write_input(&mut out, worker.name, input, "  ", None)?,
             Exports::Named(exports) => {
                 if exports.is_empty() {
                     return Err(format!(
@@ -118,12 +128,24 @@ pub fn render<'a>(workers: impl IntoIterator<Item = &'a Worker>) -> Result<Strin
                             export.input.workflow, worker.name
                         ));
                     }
+                    if let Some((_, provider)) = export.input_candidates
+                        && (provider == export.alias
+                            || !exports
+                                .iter()
+                                .any(|e| e.alias == provider && e.input_candidates.is_none()))
+                    {
+                        return Err(format!(
+                            "workflow '{}/{}' input_candidates must refer to a distinct export without input_candidates",
+                            worker.name, export.alias
+                        ));
+                    }
                     let _ = writeln!(out, "    {}:", export.alias);
                     write_input(
                         &mut out,
                         &format!("{}/{}", worker.name, export.alias),
                         &export.input,
                         "      ",
+                        export.input_candidates,
                     )?;
                 }
             }
@@ -327,7 +349,13 @@ fn reject_additional(worker: &str, value: Option<&Value>) -> Result<(), String> 
     }
 }
 
-fn write_input(out: &mut String, name: &str, input: &Input, pad: &str) -> Result<(), String> {
+fn write_input(
+    out: &mut String,
+    name: &str,
+    input: &Input,
+    pad: &str,
+    candidates: Option<(&str, &str)>,
+) -> Result<(), String> {
     if input.workflow.is_empty()
         || input
             .workflow
@@ -344,6 +372,22 @@ fn write_input(out: &mut String, name: &str, input: &Input, pad: &str) -> Result
         let _ = writeln!(out, "{pad}description: {}", quote(input.description));
     }
     let _ = writeln!(out, "{pad}input_schema: |-\n{pad}  {}", schema.as_value());
+    if let Some((field, provider)) = candidates {
+        if field.trim().is_empty()
+            || field.chars().any(char::is_control)
+            || !candidate_text_field(schema.as_value(), field)
+        {
+            return Err(format!(
+                "workflow '{name}' input_candidates field {field:?} must be a directly declared required free-text string in input_schema"
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "{pad}input_candidates:\n{pad}  field: {}\n{pad}  provider: {}",
+            quote(field),
+            quote(provider)
+        );
+    }
     let Ok(args) = project_args(name, schema) else {
         return Ok(());
     };
@@ -371,6 +415,43 @@ fn write_input(out: &mut String, name: &str, input: &Input, pad: &str) -> Result
         }
     }
     Ok(())
+}
+
+// Keep in sync with the deployed catalog parser in boreal-common.
+fn candidate_text_field(schema: &Value, field: &str) -> bool {
+    schema["type"] == "object"
+        && schema["required"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == field))
+        && [
+            "$ref",
+            "$dynamicRef",
+            "enum",
+            "const",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "not",
+            "if",
+        ]
+        .iter()
+        .all(|key| schema.get(key).is_none())
+        && schema["properties"].get(field).is_some_and(|prop| {
+            prop["type"] == "string"
+                && [
+                    "$ref",
+                    "$dynamicRef",
+                    "enum",
+                    "const",
+                    "allOf",
+                    "anyOf",
+                    "oneOf",
+                    "not",
+                    "if",
+                ]
+                .iter()
+                .all(|key| prop.get(key).is_none())
+        })
 }
 
 fn yaml_scalar(value: &Value) -> String {
@@ -510,6 +591,56 @@ mod tests {
         assert!(yaml.contains("input_schema: |-"), "{yaml}");
         assert!(yaml.contains("#/\u{24}defs/DemoInput"), "{yaml}");
         assert!(!yaml.contains("  args:"), "{yaml}");
+        assert!(!yaml.contains("input_candidates:"));
+    }
+
+    #[test]
+    fn test_render_rejects_bad_candidate_annotations() {
+        let target = || {
+            Workflow::new(
+                "restore",
+                Input::new("Restore", "", || schemars::schema_for!(DemoInput)),
+            )
+        };
+        let provider = || {
+            Workflow::new(
+                "list",
+                Input::new("List", "", || schemars::schema_for!(DemoInput)),
+            )
+        };
+        for (field, alias) in [
+            ("name", "restore"),
+            ("name", "absent"),
+            ("missing", "list"),
+            ("wait_seconds", "list"),
+        ] {
+            assert!(
+                render(&[Worker::named(
+                    "tools",
+                    vec![target().with_input_candidates(field, alias), provider()]
+                )])
+                .is_err()
+            );
+        }
+        assert!(
+            render(&[Worker::named(
+                "tools",
+                vec![
+                    target().with_input_candidates("name", "list"),
+                    provider().with_input_candidates("name", "restore")
+                ]
+            )])
+            .is_err()
+        );
+        let valid = render(&[Worker::named(
+            "tools",
+            vec![target().with_input_candidates("name", "list"), provider()],
+        )])
+        .unwrap();
+        assert!(valid.contains(
+            "      input_candidates:\n        field: \"name\"\n        provider: \"list\"\n"
+        ));
+        assert_eq!(valid.matches("input_candidates:").count(), 1);
     }
 
     #[test]

@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use temporalio_common::protos::temporal::api::{
     common::v1::{Payload, Payloads, WorkflowExecution, WorkflowType},
     enums::v1::{
         HistoryEventFilterType, QueryRejectCondition, TaskQueueKind,
-        UpdateWorkflowExecutionLifecycleStage, WorkflowExecutionStatus,
+        UpdateWorkflowExecutionLifecycleStage, WorkflowExecutionStatus, WorkflowIdConflictPolicy,
+        WorkflowIdReusePolicy,
     },
     failure::v1::Failure,
     history::v1::{HistoryEvent, history_event::Attributes as EventAttrs},
@@ -33,13 +34,21 @@ use tonic::{
 use uuid::Uuid;
 
 use boreal_common::wire::{
-    self, MessageKind, StepState, WorkflowCounts, WorkflowEvent, WorkflowStep,
+    self, CandidateRow, MessageKind, StepState, WorkflowCounts, WorkflowEvent, WorkflowStep,
 };
 
 use crate::ledger::TrackedKey;
 use crate::pg::{self, ActiveDbExecution};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
+pub const CANDIDATE_EXECUTION_TIMEOUT: Duration = Duration::from_secs(120);
+pub const CANDIDATE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartKind {
+    Run,
+    Candidates,
+}
 
 #[derive(Clone, Debug)]
 pub enum BackendError {
@@ -178,6 +187,7 @@ pub trait Backend: Send + Sync {
         workflow_type: &'a str,
         workflow_id: &'a str,
         json_payload: &'a str,
+        kind: StartKind,
     ) -> BoxFuture<'a, String>;
 
     fn describe_workflow<'a>(
@@ -195,6 +205,13 @@ pub trait Backend: Send + Sync {
         workflow_id: &'a str,
         run_id: &'a str,
     ) -> BoxFuture<'a, CloseOutcome>;
+
+    fn fetch_candidates<'a>(
+        &'a self,
+        namespace: &'a str,
+        workflow_id: &'a str,
+        run_id: &'a str,
+    ) -> BoxFuture<'a, Option<Vec<CandidateRow>>>;
 
     fn inspect_workflow<'a>(
         &'a self,
@@ -275,6 +292,34 @@ impl LiveBackend {
             .await
             .map_err(|e| BackendError::Unavailable(format!("connect temporal: {e}")))?;
         Ok(WorkflowServiceClient::new(channel))
+    }
+
+    async fn close_event(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<Option<EventAttrs>, BackendError> {
+        let mut client = self.client().await?;
+        let resp = client
+            .get_workflow_execution_history(GetWorkflowExecutionHistoryRequest {
+                namespace: namespace.to_owned(),
+                execution: Some(WorkflowExecution {
+                    workflow_id: workflow_id.to_owned(),
+                    run_id: run_id.to_owned(),
+                }),
+                maximum_page_size: 10,
+                next_page_token: Vec::new(),
+                wait_new_event: false,
+                history_event_filter_type: HistoryEventFilterType::CloseEvent as i32,
+                skip_archival: true,
+            })
+            .await
+            .map_err(BackendError::from_status)?
+            .into_inner();
+        Ok(resp
+            .history
+            .and_then(|mut history| history.events.pop()?.attributes))
     }
 
     async fn user_namespaces(
@@ -413,6 +458,108 @@ fn json_argument(raw: &str) -> Payloads {
             external_payloads: Vec::new(),
         }],
     }
+}
+
+fn decode_candidates(payloads: Option<Payloads>) -> Result<Vec<CandidateRow>, BackendError> {
+    use serde::Deserialize;
+
+    // Missing label is allowed, but an explicitly supplied label must be a string.
+    fn label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(d).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Row {
+        #[serde(default, deserialize_with = "label")]
+        label: Option<String>,
+        value: String,
+    }
+
+    let invalid = |message: &str| BackendError::InvalidArgument(message.to_owned());
+    let payloads = payloads.unwrap_or_default().payloads;
+    let [payload] = payloads.as_slice() else {
+        return Err(invalid("candidate result must have exactly one payload"));
+    };
+    if payload.metadata.get("encoding").map(Vec::as_slice) != Some(b"json/plain")
+        || !payload.external_payloads.is_empty()
+    {
+        return Err(invalid("candidate result must be inline json/plain"));
+    }
+    if payload.data.len() > wire::MAX_CANDIDATE_PAYLOAD {
+        return Err(invalid("candidate result exceeds 128 KiB"));
+    }
+    // Serde structs also accept positional sequences. Require raw row objects.
+    struct Object(Row);
+    impl<'de> Deserialize<'de> for Object {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor;
+            impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+                type Value = Object;
+                fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    out.write_str("a candidate row object")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    map: M,
+                ) -> Result<Object, M::Error> {
+                    Row::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+                }
+            }
+            d.deserialize_map(ObjectVisitor)
+        }
+    }
+    let parsed = serde_json::from_slice::<Vec<Object>>(&payload.data).map_err(|e| {
+        BackendError::InvalidArgument(format!(
+            "candidate result must be a JSON array of objects with string value and optional string label (line {}, column {})",
+            e.line(), e.column()
+        ))
+    })?;
+    let rows = parsed
+        .into_iter()
+        .map(|Object(row)| CandidateRow {
+            label: row.label,
+            value: row.value,
+        })
+        .collect::<Vec<_>>();
+    wire::validate_candidate_rows(&rows).map_err(BackendError::InvalidArgument)?;
+    Ok(rows)
+}
+
+fn start_request(
+    namespace: &str,
+    task_queue: &str,
+    workflow_type: &str,
+    workflow_id: &str,
+    json_payload: &str,
+    kind: StartKind,
+) -> StartWorkflowExecutionRequest {
+    let mut request = StartWorkflowExecutionRequest {
+        namespace: namespace.to_owned(),
+        workflow_id: workflow_id.to_owned(),
+        workflow_type: Some(WorkflowType {
+            name: workflow_type.to_owned(),
+        }),
+        task_queue: Some(TaskQueue {
+            name: task_queue.to_owned(),
+            kind: TaskQueueKind::Normal as i32,
+            normal_name: String::new(),
+        }),
+        input: Some(json_argument(json_payload)),
+        identity: "boreal-broker".into(),
+        request_id: Uuid::new_v4().to_string(),
+        ..Default::default()
+    };
+    if kind == StartKind::Candidates {
+        request.workflow_execution_timeout = Some(
+            CANDIDATE_EXECUTION_TIMEOUT
+                .try_into()
+                .expect("valid timeout"),
+        );
+        request.workflow_id_reuse_policy = WorkflowIdReusePolicy::RejectDuplicate as i32;
+        request.workflow_id_conflict_policy = WorkflowIdConflictPolicy::Fail as i32;
+    }
+    request
 }
 
 fn decode_message_result(payloads: Option<Payloads>) -> Result<String, BackendError> {
@@ -554,29 +701,34 @@ impl Backend for LiveBackend {
         workflow_type: &'a str,
         workflow_id: &'a str,
         json_payload: &'a str,
+        kind: StartKind,
     ) -> BoxFuture<'a, String> {
         Box::pin(async move {
+            let started_at = Instant::now();
             let mut client = self.client().await?;
+            let mut request = tonic::Request::new(start_request(
+                namespace,
+                task_queue,
+                workflow_type,
+                workflow_id,
+                json_payload,
+                kind,
+            ));
+            if kind == StartKind::Candidates {
+                // Deadline the server too; keep admission bounded while the
+                // durable ledger still treats a lost reply as uncertain.
+                request.set_timeout(CANDIDATE_RPC_TIMEOUT.saturating_sub(started_at.elapsed()));
+            }
             let resp = client
-                .start_workflow_execution(StartWorkflowExecutionRequest {
-                    namespace: namespace.to_owned(),
-                    workflow_id: workflow_id.to_owned(),
-                    workflow_type: Some(WorkflowType {
-                        name: workflow_type.to_owned(),
-                    }),
-                    task_queue: Some(TaskQueue {
-                        name: task_queue.to_owned(),
-                        kind: TaskQueueKind::Normal as i32,
-                        normal_name: String::new(),
-                    }),
-                    input: Some(json_argument(json_payload)),
-                    identity: "boreal-broker".into(),
-                    request_id: Uuid::new_v4().to_string(),
-                    ..Default::default()
-                })
+                .start_workflow_execution(request)
                 .await
                 .map_err(BackendError::from_status)?
                 .into_inner();
+            if kind == StartKind::Candidates && (!resp.started || resp.run_id.trim().is_empty()) {
+                return Err(BackendError::Internal(
+                    "Temporal did not acknowledge a new lookup run".into(),
+                ));
+            }
             Ok(resp.run_id)
         })
     }
@@ -654,30 +806,7 @@ impl Backend for LiveBackend {
         run_id: &'a str,
     ) -> BoxFuture<'a, CloseOutcome> {
         Box::pin(async move {
-            let mut client = self.client().await?;
-            let resp = client
-                .get_workflow_execution_history(GetWorkflowExecutionHistoryRequest {
-                    namespace: namespace.to_owned(),
-                    execution: Some(WorkflowExecution {
-                        workflow_id: workflow_id.to_owned(),
-                        run_id: run_id.to_owned(),
-                    }),
-                    maximum_page_size: 10,
-                    next_page_token: Vec::new(),
-                    wait_new_event: false,
-                    history_event_filter_type: HistoryEventFilterType::CloseEvent as i32,
-                    skip_archival: true,
-                })
-                .await
-                .map_err(BackendError::from_status)?
-                .into_inner();
-            let Some(history) = resp.history else {
-                return Ok(CloseOutcome::Running);
-            };
-            let Some(event) = history.events.into_iter().last() else {
-                return Ok(CloseOutcome::Running);
-            };
-            match event.attributes {
+            match self.close_event(namespace, workflow_id, run_id).await? {
                 Some(EventAttrs::WorkflowExecutionCompletedEventAttributes(attr)) => {
                     Ok(CloseOutcome::Completed(decode_payloads(attr.result)))
                 }
@@ -721,6 +850,36 @@ impl Backend for LiveBackend {
                     })
                 }
                 _ => Ok(CloseOutcome::Running),
+            }
+        })
+    }
+
+    fn fetch_candidates<'a>(
+        &'a self,
+        namespace: &'a str,
+        workflow_id: &'a str,
+        run_id: &'a str,
+    ) -> BoxFuture<'a, Option<Vec<CandidateRow>>> {
+        Box::pin(async move {
+            let event = self
+                .close_event(namespace, workflow_id, run_id)
+                .await
+                .map_err(|e| match e {
+                    BackendError::NotFound(_) => {
+                        BackendError::NotFound("lookup run history not found".into())
+                    }
+                    _ => BackendError::Unavailable("could not read lookup run history".into()),
+                })?;
+            match event {
+                Some(EventAttrs::WorkflowExecutionCompletedEventAttributes(attr))
+                    if attr.new_execution_run_id.is_empty() =>
+                {
+                    decode_candidates(attr.result).map(Some)
+                }
+                None => Ok(None),
+                _ => Err(BackendError::InvalidArgument(
+                    "lookup did not complete as a single run".into(),
+                )),
             }
         })
     }
@@ -1728,6 +1887,118 @@ fn build_inspection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_start_has_a_finite_execution_timeout_and_rejects_id_conflicts() {
+        let start = |kind| start_request("bob", "alice-tools", "ListBuilds", "id", "{}", kind);
+        let normal = start(StartKind::Run);
+        assert!(normal.workflow_execution_timeout.is_none());
+        assert_eq!(
+            normal.workflow_id_reuse_policy(),
+            WorkflowIdReusePolicy::Unspecified
+        );
+        assert_eq!(
+            normal.workflow_id_conflict_policy(),
+            WorkflowIdConflictPolicy::Unspecified
+        );
+        let discovery = start(StartKind::Candidates);
+        assert_eq!(
+            discovery.workflow_id_reuse_policy(),
+            WorkflowIdReusePolicy::RejectDuplicate
+        );
+        assert_eq!(
+            discovery.workflow_id_conflict_policy(),
+            WorkflowIdConflictPolicy::Fail
+        );
+        assert_eq!(discovery.workflow_execution_timeout.unwrap().seconds, 120);
+        assert!(discovery.workflow_run_timeout.is_none());
+        assert!(discovery.retry_policy.is_none());
+    }
+
+    #[test]
+    fn candidate_payload_is_strict_bounded_and_preserves_exact_strings() {
+        let decode = |raw: &str| decode_candidates(Some(json_argument(raw)));
+        let rows = decode(
+            r#"[{"value":"  café:build  "},{"value":"other","label":"Build 42 — recovery"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0],
+            CandidateRow {
+                value: "  café:build  ".into(),
+                label: None
+            }
+        );
+        assert_eq!(rows[1].label.as_deref(), Some("Build 42 — recovery"));
+        assert!(decode("[]").unwrap().is_empty());
+        for invalid in [
+            "{}",
+            "null",
+            r#""[]""#,
+            r#"["x"]"#,
+            r#"[["x","secret"]]"#,
+            r#"[{"label":"x"}]"#,
+            r#"[{"value":5}]"#,
+            r#"[{"value":"x","label":null}]"#,
+            r#"[{"value":"x","label":3}]"#,
+            r#"[{"value":"x","wrong":"secret"}]"#,
+            r#"[{"value":"x","value":"secret"}]"#,
+            r#"[{"value":"x"},{"value":"x"}]"#,
+            r#"[{"value":"   "}]"#,
+            r#"[{"value":"x","label":""}]"#,
+            r#"[{"value":"x\u001b[0m"}]"#,
+            r#"[{"value":"x\u202e"}]"#,
+        ] {
+            let error = decode(invalid).unwrap_err().detail();
+            assert!(
+                error.contains("candidate") && !error.contains("secret"),
+                "{error}"
+            );
+        }
+        assert!(
+            decode(&format!(
+                "[]{}",
+                " ".repeat(wire::MAX_CANDIDATE_PAYLOAD - 2)
+            ))
+            .is_ok()
+        );
+        assert!(
+            decode(&" ".repeat(wire::MAX_CANDIDATE_PAYLOAD + 1))
+                .unwrap_err()
+                .detail()
+                .contains("128 KiB")
+        );
+        let too_many = serde_json::Value::Array(
+            (0..129)
+                .map(|i| serde_json::json!({"value": i.to_string()}))
+                .collect(),
+        );
+        assert!(
+            decode(&too_many.to_string())
+                .unwrap_err()
+                .detail()
+                .contains("128 rows")
+        );
+        let mut payloads = json_argument("[]");
+        let inline = payloads.payloads[0].clone();
+        payloads.payloads.push(inline.clone());
+        assert!(decode_candidates(Some(payloads)).is_err());
+        assert!(decode_candidates(None).is_err());
+        let mut wrong_encoding = inline.clone();
+        wrong_encoding.metadata.clear();
+        let mut external = inline;
+        external.external_payloads.push(Default::default());
+        for payload in [wrong_encoding, external] {
+            assert!(
+                decode_candidates(Some(Payloads {
+                    payloads: vec![payload]
+                }))
+                .unwrap_err()
+                .detail()
+                .contains("inline json/plain")
+            );
+        }
+    }
 
     #[test]
     fn test_message_results_preserve_json_and_reject_unsupported_payloads() {

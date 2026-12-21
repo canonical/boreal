@@ -38,7 +38,7 @@ macro_rules! __worker_main {
         package = $package:literal,
         $(default_workflow = $default:literal,)?
         workflows = {
-            $( $kind:ident $name:path $( : $workflow:ty )? $( => $description:literal )? ),+ $(,)?
+            $( $kind:ident $name:path $( : $workflow:ty )? $( => $description:literal $( [input_candidates = ($field:literal, $provider:literal)] )? )? ),+ $(,)?
         },
         configure = |$builder:ident| $configure:expr $(,)?
     ) => {
@@ -55,7 +55,7 @@ macro_rules! __worker_main {
 
         pub fn schema() -> $crate::schema::Worker {
             $crate::schema::Worker::from_exports($package, [
-                $( $crate::__worker_main!(@export $kind $name $(: $workflow)? $(=> $description)?), )+
+                $( $crate::__worker_main!(@export $kind $name $(: $workflow)? $(=> $description $([$field, $provider])?)?), )+
             ].into_iter().flatten().collect())$(.with_default_workflow($default))?
         }
     };
@@ -68,11 +68,11 @@ macro_rules! __worker_main {
     (@register $options:ident, internal $workflow:path) => {
         $options.register_workflow::<$workflow>()?
     };
-    (@export export $alias:path : $workflow:ty => $description:literal) => {
-        Some($crate::schema::Workflow::of::<$workflow>(stringify!($alias), $description))
+    (@export export $alias:path : $workflow:ty => $description:literal $([$field:literal, $provider:literal])?) => {
+        Some($crate::schema::Workflow::of::<$workflow>(stringify!($alias), $description)$(.with_input_candidates($field, $provider))?)
     };
-    (@export export $workflow:path => $description:literal) => {
-        Some($crate::schema::Workflow::of_type::<$workflow>($description))
+    (@export export $workflow:path => $description:literal $([$field:literal, $provider:literal])?) => {
+        Some($crate::schema::Workflow::of_type::<$workflow>($description)$(.with_input_candidates($field, $provider))?)
     };
     (@export internal $workflow:path) => { None };
 }

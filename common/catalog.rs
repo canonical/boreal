@@ -277,6 +277,17 @@ impl Package {
             .values()
             .find(|workflow| workflow.workflow_type == workflow_type)
     }
+
+    /// Resolve a candidate binding in this package, never a caller-selected provider.
+    pub fn candidate_provider(&self, target: &Workflow, field: &str) -> Option<(&str, &Workflow)> {
+        let binding = target
+            .input_candidates
+            .as_ref()
+            .filter(|b| b.field == field)?;
+        self.workflows
+            .get_key_value(&binding.provider)
+            .map(|(alias, provider)| (alias.as_str(), provider))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -287,9 +298,20 @@ pub struct Workflow {
     positional: bool,
     legacy: bool,
     input: Schema,
+    input_candidates: Option<InputCandidates>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct InputCandidates {
+    field: String,
+    provider: String,
 }
 
 impl Workflow {
+    pub fn candidate_field(&self) -> Option<&str> {
+        self.input_candidates.as_ref().map(|b| b.field.as_str())
+    }
+
     pub fn workflow_type(&self) -> &str {
         &self.workflow_type
     }
@@ -1246,9 +1268,15 @@ fn parse_packages(doc: &Value) -> Result<BTreeMap<String, Package>, Error> {
             .as_map()
             .ok_or_else(|| Error::InvalidCatalog(format!("package '{name}' must be a mapping")))?;
         let workflows = if let Some(exports) = pkg_map.get("workflows") {
-            if ["workflow", "description", "args", "input_schema"]
-                .iter()
-                .any(|key| pkg_map.contains_key(*key))
+            if [
+                "workflow",
+                "description",
+                "args",
+                "input_schema",
+                "input_candidates",
+            ]
+            .iter()
+            .any(|key| pkg_map.contains_key(*key))
             {
                 return Err(Error::InvalidCatalog(format!(
                     "package '{name}' mixes single and named workflow fields"
@@ -1283,8 +1311,25 @@ fn parse_packages(doc: &Value) -> Result<BTreeMap<String, Package>, Error> {
                 }
                 workflows.insert(alias.clone(), workflow);
             }
+            for (alias, target) in &workflows {
+                if let Some(binding) = &target.input_candidates
+                    && (alias == &binding.provider
+                        || !workflows
+                            .get(&binding.provider)
+                            .is_some_and(|provider| provider.input_candidates.is_none()))
+                {
+                    return Err(Error::InvalidCatalog(format!(
+                        "workflow '{name}/{alias}' input_candidates must refer to a distinct export without input_candidates"
+                    )));
+                }
+            }
             workflows
         } else {
+            if pkg_map.contains_key("input_candidates") {
+                return Err(Error::InvalidCatalog(format!(
+                    "package '{name}' input_candidates requires a named workflow export"
+                )));
+            }
             BTreeMap::from([(name.clone(), parse_workflow(name, pkg_map)?)])
         };
         let default_workflow = pkg_map
@@ -1377,6 +1422,20 @@ fn parse_workflow(name: &str, map: &BTreeMap<String, Value>) -> Result<Workflow,
         }
     };
     let legacy = full.is_none();
+    let input_candidates = map.get("input_candidates").map(|raw| {
+        let (field, provider) = raw.as_map().filter(|m| m.len() == 2).and_then(|m| {
+            Some((m.get("field")?.as_str()?, m.get("provider")?.as_str()?))
+        }).filter(|(field, provider)| !field.trim().is_empty() && !field.chars().any(char::is_control) && valid_ident(provider))
+        .ok_or_else(|| Error::InvalidCatalog(format!(
+            "workflow '{name}' input_candidates requires 'field' and a local 'provider' alias"
+        )))?;
+        if !full.as_ref().is_some_and(|schema| candidate_text_field(schema, field)) {
+            return Err(Error::InvalidCatalog(format!(
+                "workflow '{name}' input_candidates field {field:?} must be a directly declared required free-text string in input_schema"
+            )));
+        }
+        Ok(InputCandidates { field: field.to_owned(), provider: provider.to_owned() })
+    }).transpose()?;
     let schema = Schema::new(full.unwrap_or_else(|| legacy_schema(&args)))
         .map_err(|e| Error::InvalidCatalog(format!("workflow '{name}' input schema: {e}")))?;
     Ok(Workflow {
@@ -1386,7 +1445,45 @@ fn parse_workflow(name: &str, map: &BTreeMap<String, Value>) -> Result<Workflow,
         positional: legacy || map.contains_key("args"),
         legacy,
         input: schema,
+        input_candidates,
     })
+}
+
+// Keep in sync with the standalone SDK catalog renderer.
+fn candidate_text_field(schema: &input::Value, field: &str) -> bool {
+    schema["type"] == "object"
+        && schema["required"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == field))
+        && [
+            "$ref",
+            "$dynamicRef",
+            "enum",
+            "const",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "not",
+            "if",
+        ]
+        .iter()
+        .all(|key| schema.get(key).is_none())
+        && schema["properties"].get(field).is_some_and(|prop| {
+            prop["type"] == "string"
+                && [
+                    "$ref",
+                    "$dynamicRef",
+                    "enum",
+                    "const",
+                    "allOf",
+                    "anyOf",
+                    "oneOf",
+                    "not",
+                    "if",
+                ]
+                .iter()
+                .all(|key| prop.get(key).is_none())
+        })
 }
 
 fn legacy_schema(args: &[Arg]) -> input::Value {
@@ -1694,6 +1791,57 @@ fn parse_string_set(value: &Value, key: &str) -> Result<BTreeSet<String>, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_bindings_are_local_named_and_direct() {
+        let schema = r#"
+tools:
+  default_workflow: restore
+  workflows:
+    restore:
+      workflow: Restore
+      input_schema: |-
+        {"type":"object","required":["source"],"properties":{"source":{"type":"string"}}}
+      input_candidates:
+        field: source
+        provider: list-builds
+    list-builds:
+      workflow: ListBuilds
+      args: []
+"#;
+        let load = |raw: &str| Catalog::from_yaml(raw, &BTreeMap::new());
+        let cat = load(schema).unwrap();
+        let package = &cat.packages()["tools"];
+        let restore = package.select(None).unwrap();
+        assert_eq!(restore.candidate_field(), Some("source"));
+        let (alias, provider) = package.candidate_provider(restore, "source").unwrap();
+        assert_eq!(alias, "list-builds");
+        assert_eq!(provider.validate_json("{}").unwrap(), "{}");
+        assert_eq!(provider.candidate_field(), None);
+        assert!(package.candidate_provider(restore, "different").is_none());
+        for (old, new) in [
+            ("field: source", "field: missing"),
+            ("provider: list-builds", "provider: restore"),
+            ("provider: list-builds", "provider: missing"),
+            ("provider: list-builds", "provider: tools/list-builds"),
+            (
+                "provider: list-builds",
+                "provider: list-builds\n        project: uri",
+            ),
+            (r#""required":["source"],"#, ""),
+            (r#""type":"string""#, r#""type":["string","null"]"#),
+            (r#""type":"string""#, r#""type":"string","enum":["a"]"#),
+            (r#""type":"string""#, r#""type":"string","const":"a""#),
+            (r#""type":"string""#, r##""$ref":"#/properties/source""##),
+            (
+                "      args: []",
+                "      input_schema: |-\n        {\"type\":\"object\",\"required\":[\"other\"],\"properties\":{\"other\":{\"type\":\"string\"}}}\n      input_candidates:\n        field: other\n        provider: restore",
+            ),
+        ] {
+            assert!(load(&schema.replace(old, new)).is_err(), "accepted {new}");
+        }
+        assert!(load("tools:\n  workflow: Restore\n  input_candidates:\n    field: source\n    provider: list-builds\n").is_err());
+    }
 
     #[test]
     fn test_demo_lab_policy_argument_encoding_and_execution_verification() {

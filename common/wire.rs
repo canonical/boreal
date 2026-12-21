@@ -1,8 +1,14 @@
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
 pub const BROKER_SOCKET: &str = "/run/boreal/broker.sock";
 pub const UPDATER_SOCKET: &str = "/run/boreal/updater.sock";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const CANDIDATE_ID_PREFIX: &str = "boreal-lookup-";
+pub const MAX_CANDIDATE_PAYLOAD: usize = 128 * 1024;
+pub const MAX_CANDIDATE_ROWS: usize = 128;
+pub const MAX_CANDIDATE_LABEL: usize = 256;
+pub const MAX_CANDIDATE_VALUE: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
@@ -12,6 +18,7 @@ pub enum ErrorCode {
     AdmissionClosed,
     Unavailable,
     Internal,
+    CandidateStartUnknown,
 }
 
 impl ErrorCode {
@@ -23,6 +30,7 @@ impl ErrorCode {
             Self::AdmissionClosed => 4,
             Self::Unavailable => 5,
             Self::Internal => 6,
+            Self::CandidateStartUnknown => 7,
         }
     }
 
@@ -34,6 +42,7 @@ impl ErrorCode {
             4 => Ok(Self::AdmissionClosed),
             5 => Ok(Self::Unavailable),
             6 => Ok(Self::Internal),
+            7 => Ok(Self::CandidateStartUnknown),
             _ => Err(Error::Decode("invalid error code tag")),
         }
     }
@@ -116,6 +125,65 @@ pub enum Request {
         name: String,
         input: Option<String>,
     },
+    StartCandidates {
+        target: CandidateTarget,
+        target_id: String,
+        id: String,
+        input: String,
+    },
+    CandidateResult {
+        target: CandidateTarget,
+        id: String,
+        run_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateTarget {
+    pub owner: String,
+    pub worker: String,
+    pub workflow: Option<String>,
+    pub field: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateRow {
+    pub label: Option<String>,
+    pub value: String,
+}
+
+pub fn candidate_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub fn validate_candidate_rows(rows: &[CandidateRow]) -> Result<(), String> {
+    if rows.len() > MAX_CANDIDATE_ROWS {
+        return Err(format!(
+            "candidate result exceeds {MAX_CANDIDATE_ROWS} rows"
+        ));
+    }
+    let mut values = BTreeSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let validate = |s: &str, field: &str, limit| {
+            if s.len() > limit || s.trim().is_empty() || s.chars().any(candidate_control) {
+                Err(format!(
+                    "candidate row {} {field} must be nonblank, at most {limit} UTF-8 bytes, and free of terminal controls",
+                    i + 1
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        validate(&row.value, "value", MAX_CANDIDATE_VALUE)?;
+        if let Some(label) = &row.label {
+            validate(label, "label", MAX_CANDIDATE_LABEL)?;
+        }
+        if !values.insert(row.value.as_str()) {
+            return Err(format!("candidate row {} has a duplicate value", i + 1));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,6 +372,11 @@ pub enum Response {
     MessageResult {
         output: String,
     },
+    CandidatesStarted {
+        run_id: String,
+    },
+    CandidatesPending,
+    Candidates(Vec<CandidateRow>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,7 +546,14 @@ impl<'a> Decoder<'a> {
     }
 
     fn str(&mut self) -> Result<String, Error> {
+        self.bounded_str(MAX_FRAME_BYTES)
+    }
+
+    fn bounded_str(&mut self, max: usize) -> Result<String, Error> {
         let len = self.u32()? as usize;
+        if len > max {
+            return Err(Error::Decode("IPC string exceeds size limit"));
+        }
         let bytes = self.take(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
@@ -481,9 +561,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn opt_str(&mut self) -> Result<Option<String>, Error> {
+        self.bounded_opt_str(MAX_FRAME_BYTES)
+    }
+
+    fn bounded_opt_str(&mut self, max: usize) -> Result<Option<String>, Error> {
         match self.u8()? {
             0 => Ok(None),
-            1 => Ok(Some(self.str()?)),
+            1 => Ok(Some(self.bounded_str(max)?)),
             _ => Err(Error::Decode("invalid option tag")),
         }
     }
@@ -505,6 +589,24 @@ impl<'a> Decoder<'a> {
         } else {
             Err(Error::Decode("unexpected trailing bytes in IPC frame"))
         }
+    }
+}
+
+impl CandidateTarget {
+    fn encode(&self, enc: &mut Encoder) {
+        enc.str(&self.owner);
+        enc.str(&self.worker);
+        enc.opt_str(self.workflow.as_deref());
+        enc.str(&self.field);
+    }
+
+    fn decode(dec: &mut Decoder<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            owner: dec.str()?,
+            worker: dec.str()?,
+            workflow: dec.opt_str()?,
+            field: dec.str()?,
+        })
     }
 }
 
@@ -593,6 +695,24 @@ impl Request {
                 enc.str(name);
                 enc.opt_str(input.as_deref());
             }
+            Self::StartCandidates {
+                target,
+                target_id,
+                id,
+                input,
+            } => {
+                enc.u8(14);
+                target.encode(&mut enc);
+                enc.str(target_id);
+                enc.str(id);
+                enc.str(input);
+            }
+            Self::CandidateResult { target, id, run_id } => {
+                enc.u8(15);
+                target.encode(&mut enc);
+                enc.str(id);
+                enc.str(run_id);
+            }
         }
         enc.finish()
     }
@@ -656,6 +776,17 @@ impl Request {
                 kind: MessageKind::from_tag(dec.u8()?)?,
                 name: dec.str()?,
                 input: dec.opt_str()?,
+            },
+            14 => Self::StartCandidates {
+                target: CandidateTarget::decode(&mut dec)?,
+                target_id: dec.bounded_str(255)?,
+                id: dec.bounded_str(255)?,
+                input: dec.bounded_str(crate::input::MAX_BYTES)?,
+            },
+            15 => Self::CandidateResult {
+                target: CandidateTarget::decode(&mut dec)?,
+                id: dec.bounded_str(255)?,
+                run_id: dec.bounded_str(255)?,
             },
             _ => return Err(Error::Decode("unknown Request tag")),
         };
@@ -930,6 +1061,26 @@ impl Response {
                 enc.u8(13);
                 enc.str(output);
             }
+            Self::CandidatesStarted { run_id } => {
+                enc.u8(14);
+                enc.str(run_id);
+            }
+            Self::CandidatesPending => enc.u8(15),
+            Self::Candidates(rows) => {
+                if let Err(message) = validate_candidate_rows(rows) {
+                    return Self::Error {
+                        code: ErrorCode::Internal,
+                        message,
+                    }
+                    .encode();
+                }
+                enc.u8(16);
+                enc.u32(rows.len() as u32);
+                for row in rows {
+                    enc.opt_str(row.label.as_deref());
+                    enc.str(&row.value);
+                }
+            }
         }
         enc.finish()
     }
@@ -1028,6 +1179,27 @@ impl Response {
             11 => Self::View(decode_view(&mut dec)?),
             12 => Self::SignalAccepted,
             13 => Self::MessageResult { output: dec.str()? },
+            14 => Self::CandidatesStarted {
+                run_id: dec.bounded_str(255)?,
+            },
+            15 => Self::CandidatesPending,
+            16 => {
+                let count = dec.u32()? as usize;
+                if count > MAX_CANDIDATE_ROWS {
+                    return Err(Error::Decode("too many candidate rows"));
+                }
+                let rows = (0..count)
+                    .map(|_| {
+                        Ok(CandidateRow {
+                            label: dec.bounded_opt_str(MAX_CANDIDATE_LABEL)?,
+                            value: dec.bounded_str(MAX_CANDIDATE_VALUE)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                validate_candidate_rows(&rows)
+                    .map_err(|_| Error::Decode("invalid candidate rows"))?;
+                Self::Candidates(rows)
+            }
             _ => return Err(Error::Decode("unknown Response tag")),
         };
         dec.finish()?;
@@ -1193,6 +1365,80 @@ pub fn format_duration_ms(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_wire_tags_and_bounds() {
+        let target = CandidateTarget {
+            owner: "alice".into(),
+            worker: "tools".into(),
+            workflow: Some("restore".into()),
+            field: "source".into(),
+        };
+        let start = Request::StartCandidates {
+            target: target.clone(),
+            target_id: "target".into(),
+            id: "lookup".into(),
+            input: "{}".into(),
+        };
+        let result = Request::CandidateResult {
+            target: target.clone(),
+            id: "lookup".into(),
+            run_id: "run".into(),
+        };
+        for (tag, req) in [(14, start), (15, result)] {
+            let encoded = req.encode();
+            assert_eq!(encoded[0], tag);
+            assert_eq!(Request::decode(&encoded).unwrap(), req);
+            assert!(Request::decode(&encoded[..encoded.len() - 1]).is_err());
+        }
+        let oversize = Request::StartCandidates {
+            target,
+            target_id: "target".into(),
+            id: "lookup".into(),
+            input: " ".repeat(crate::input::MAX_BYTES + 1),
+        };
+        assert!(Request::decode(&oversize.encode()).is_err());
+        let rows = vec![
+            CandidateRow {
+                label: None,
+                value: "  ź  ".into(),
+            },
+            CandidateRow {
+                label: Some("Build".into()),
+                value: "another".into(),
+            },
+        ];
+        for (tag, response) in [
+            (
+                14,
+                Response::CandidatesStarted {
+                    run_id: "run".into(),
+                },
+            ),
+            (15, Response::CandidatesPending),
+            (16, Response::Candidates(rows.clone())),
+        ] {
+            let encoded = response.encode();
+            assert_eq!(encoded[0], tag);
+            assert_eq!(Response::decode(&encoded).unwrap(), response);
+        }
+        let mut too_many = vec![16];
+        too_many.extend_from_slice(&((MAX_CANDIDATE_ROWS + 1) as u32).to_be_bytes());
+        assert!(Response::decode(&too_many).is_err());
+        for (label, value) in [
+            (None, "\u{1b}[3J".into()),
+            (Some("é".repeat(129)), "valid".into()),
+            (None, "a".repeat(513)),
+        ] {
+            let row = CandidateRow { label, value };
+            assert!(validate_candidate_rows(std::slice::from_ref(&row)).is_err());
+            assert!(matches!(
+                Response::decode(&Response::Candidates(vec![row]).encode()),
+                Ok(Response::Error { .. })
+            ));
+        }
+        assert!(validate_candidate_rows(&[rows[0].clone(), rows[0].clone()]).is_err());
+    }
 
     #[test]
     fn test_shell_and_updater_ipc_frames_roundtrip() {

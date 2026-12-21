@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use boreal_common::catalog::Catalog;
-use boreal_common::{netns, os};
 use boreal_common::wire::{
     self, BROKER_SOCKET, ErrorCode, Request, Response, UPDATER_SOCKET, UpdaterRequest,
     UpdaterResponse,
 };
+use boreal_common::{netns, os};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 
