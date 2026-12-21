@@ -165,6 +165,66 @@ interactive form, pass the input with `--input-json`.
 The broker validates against the selected workflow's schema. Keep business
 rules and checks not expressed by that schema in the workflow itself.
 
+### Offer workflow-output candidates for a field
+
+In a named export, opt one directly declared, required, non-null, free-text
+string field into browsing. Point it at a different named export on the same
+worker. The provider has its own form input; it does not receive target drafts
+or depend on their values. A provider cannot itself declare `input_candidates`.
+
+```rust,ignore
+// In worker::main!'s workflows block:
+export restore: RestoreWorkflow => "Restore a build"
+    [input_candidates = ("source", "list_builds")],
+export list_builds: ListBuildsWorkflow => "List available builds",
+```
+
+The provider string must match the alias exactly. With a custom schema binary
+use `Workflow::of::<RestoreWorkflow>("restore", "Restore a build").with_input_candidates("source", "list-builds")`
+and export `Workflow::of::<ListBuildsWorkflow>("list-builds", "List available builds")`.
+In a handwritten catalog the annotation sits next to `input_schema`:
+
+```yaml
+tools:
+  workflows:
+    restore:
+      workflow: RestoreWorkflow
+      input_schema: |-
+        {"type":"object","required":["source"],"properties":{"source":{"type":"string"}}}
+      input_candidates:
+        field: source
+        provider: list-builds
+    list-builds:
+      workflow: ListBuildsWorkflow
+      input_schema: |-
+        {"type":"object","properties":{},"additionalProperties":false}
+```
+
+Use the normal Temporal JSON converter and return an array of objects as
+one inline `json/plain` payload, not a string containing JSON:
+
+```json
+[
+  {"value":"fixture-share:builds/recovery-42"},
+  {"label":"Build 42 — recovery","value":"fixture-share:builds/other"}
+]
+```
+
+`value` is the exact string put into the form; no trimming or projection.
+Omit `label` to display and search `value`, or supply a string to display it
+and search both strings. `null`, extra keys, duplicate values, blank strings,
+and terminal control characters (including bidi controls) are rejected. The
+limits are 128 KiB per payload, 128 rows, 256 UTF-8 bytes per label, and
+512 per value. An empty array means no candidates.
+
+Use a pure, finite discovery workflow: read-only discovery, no side effects,
+secrets, or Continue-As-New. Browse starts a real execution in the operator's
+namespace, with a two-minute execution timeout. Leaving the UI does not
+cancel it. The provider is also an ordinary export; callers can run it
+directly. `--input-json` (including `-`), `--no-ask`, and script launches never
+fetch candidates; provide the target input directly. See the [interactive
+form guide](../docs/workflows.md#browse-field-candidates).
+
 ## Upgrade from `boreal-worker`
 
 Update the pinned Boreal revision and rename the Cargo path dependency to

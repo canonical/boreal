@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use boreal_common::catalog::Catalog;
@@ -12,6 +14,7 @@ use boreal_common::wire::{
 };
 
 type MockRunningMap = BTreeMap<(String, String), (String, String)>;
+static LOOKUP_REQUEST_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub enum Mode {
     Live {
@@ -58,6 +61,42 @@ impl Mode {
                 running,
             } => Ok(mock_dispatch(catalog, caller, running, req)),
         }
+    }
+
+    /// Dedicated lookup transport; the foreground remains the only terminal
+    /// reader. Dropping the receiver abandons the reply, not the workflow.
+    pub fn candidate_request(
+        &self,
+        req: Request,
+    ) -> Result<Receiver<Result<Response, String>>, String> {
+        let Self::Live { socket } = self else {
+            return Err("candidate browsing requires a live broker".into());
+        };
+        if LOOKUP_REQUEST_ACTIVE.swap(true, Ordering::AcqRel) {
+            return Err(
+                "a previous lookup request is still in flight; try again after it returns".into(),
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        let socket = socket.clone();
+        if std::thread::Builder::new()
+            .name("boreal-lookup".into())
+            .spawn(move || {
+                let reply = send_ipc(
+                    &socket,
+                    &req,
+                    Duration::from_secs(12),
+                    Duration::from_secs(2),
+                );
+                LOOKUP_REQUEST_ACTIVE.store(false, Ordering::Release);
+                let _ = tx.send(reply);
+            })
+            .is_err()
+        {
+            LOOKUP_REQUEST_ACTIVE.store(false, Ordering::Release);
+            return Err("could not start lookup transport".into());
+        }
+        Ok(rx)
     }
 
     pub fn prompt_summary(&self) -> Option<PromptSummary> {
@@ -223,6 +262,10 @@ fn mock_dispatch(
         Request::SendMessage { .. } => Response::Error {
             code: wire::ErrorCode::Unavailable,
             message: "send-message is unavailable in the standalone mock preview".into(),
+        },
+        Request::StartCandidates { .. } | Request::CandidateResult { .. } => Response::Error {
+            code: wire::ErrorCode::Unavailable,
+            message: "candidate browsing requires a live broker".into(),
         },
         Request::Summary => {
             let count = running
@@ -410,6 +453,9 @@ pub fn print_response(resp: &Response, mock: bool) -> bool {
             false
         }
         Response::Summary(_) | Response::View(_) => true,
+        Response::CandidatesStarted { .. }
+        | Response::CandidatesPending
+        | Response::Candidates(_) => false,
     }
 }
 

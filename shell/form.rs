@@ -1,11 +1,17 @@
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 
 use boreal_common::catalog;
 use boreal_common::input::{MAX_BYTES, Map, Schema, Value, parse};
+use boreal_common::wire::{CANDIDATE_ID_PREFIX, CandidateTarget};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Attributes, Print, SetAttribute, SetAttributes};
 use crossterm::terminal::{self, ClearType};
 use crossterm::{cursor, execute, queue};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::{candidates, client::Mode, command, picker};
 
 type FieldId = usize;
 
@@ -15,6 +21,7 @@ struct Form<'a> {
     // payload. The current row order is projected from the selected branches.
     fields: Vec<Field>,
     root: FieldId,
+    id: Option<FieldId>,
 }
 
 struct Field {
@@ -121,16 +128,28 @@ impl<'a> Form<'a> {
         default_id: String,
         initial: &Value,
     ) -> Result<Self, String> {
+        Self::build_form(schema, Some((id, default_id)), initial)
+    }
+
+    fn build_form(
+        schema: &'a Schema,
+        launch_id: Option<(Option<String>, String)>,
+        initial: &Value,
+    ) -> Result<Self, String> {
         let mut form = Self {
             schema,
             fields: Vec::new(),
             root: 0,
+            id: None,
         };
-        form.add("--id", Some("Workflow ID"), Kind::Id(default_id))?;
-        if let Some(id) = id {
-            catalog::validate_workflow_id(&id).map_err(|e| e.detail())?;
-            form.fields[0].draft = Some(id.clone());
-            form.fields[0].answer = Some(Answer::Value(Some(Value::String(id))));
+        if let Some((id, default_id)) = launch_id {
+            let field = form.add("--id", Some("Workflow ID"), Kind::Id(default_id))?;
+            form.id = Some(field);
+            if let Some(id) = id {
+                catalog::validate_workflow_id(&id).map_err(|e| e.detail())?;
+                form.fields[field].draft = Some(id.clone());
+                form.fields[field].answer = Some(Answer::Value(Some(Value::String(id))));
+            }
         }
         form.root = form.build(schema.value(), "", None, false, 0)?;
         if !initial.as_object().is_some_and(Map::is_empty) {
@@ -599,7 +618,7 @@ impl<'a> Form<'a> {
     }
 
     fn steps(&self) -> Vec<FieldId> {
-        let mut ids = vec![0];
+        let mut ids = Vec::from_iter(self.id);
         self.walk(self.root, &mut ids);
         ids
     }
@@ -642,18 +661,38 @@ impl<'a> Form<'a> {
         }
     }
 
-    fn submission(&self) -> Result<(String, String), String> {
-        let id = self
-            .value(0)
+    fn workflow_id(&self) -> Result<String, String> {
+        self.id
+            .and_then(|id| self.value(id))
             .and_then(|id| id.as_str().map(str::to_owned))
-            .ok_or("workflow ID is missing")?;
+            .ok_or_else(|| "workflow ID is missing".into())
+    }
+
+    fn encode_input(&self) -> Result<String, String> {
         let value = self.value(self.root).ok_or("workflow input is missing")?;
         let encoded = value.to_string();
         if encoded.len() > MAX_BYTES {
             return Err(format!("workflow input exceeds {MAX_BYTES} bytes"));
         }
         self.schema.validate(&value)?;
-        Ok((id, encoded))
+        Ok(encoded)
+    }
+
+    fn candidate_field(&self, name: &str) -> Option<FieldId> {
+        let Kind::Object(children) = &self.fields[self.root].kind else {
+            return None;
+        };
+        children.iter().find_map(|(key, id)| {
+            (key == name
+                && matches!(
+                    self.fields[*id].kind,
+                    Kind::Scalar {
+                        scalar: Scalar::String,
+                        ..
+                    }
+                ))
+            .then_some(*id)
+        })
     }
 }
 
@@ -859,7 +898,7 @@ enum Surface {
     Alternate,
 }
 
-struct Screen {
+pub(crate) struct Screen {
     surface: Surface,
     restore_cooked_mode: bool,
 }
@@ -887,7 +926,7 @@ impl Screen {
         Ok(guard)
     }
 
-    fn size(&self) -> (usize, usize) {
+    pub(crate) fn size(&self) -> (usize, usize) {
         let (width, height) = size();
         match self.surface {
             // Leave room for the submitted command wherever possible.
@@ -896,7 +935,7 @@ impl Screen {
         }
     }
 
-    fn draw(&self, lines: &[Line], width: usize) -> Result<(), String> {
+    pub(crate) fn draw(&self, lines: &[Line], width: usize) -> Result<(), String> {
         let mut frame = Vec::new();
         render(&mut frame, self.surface, lines, width).map_err(|e| e.to_string())?;
         let mut out = io::stdout().lock();
@@ -937,15 +976,11 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-fn cell_estimate(ch: char) -> usize {
-    if ch.is_ascii() { 1 } else { 2 }
+pub(crate) fn cells(s: &str) -> usize {
+    UnicodeWidthStr::width(s)
 }
 
-fn cells(s: &str) -> usize {
-    s.chars().map(cell_estimate).sum()
-}
-
-fn clip(s: &str, budget: usize, tail: bool) -> String {
+pub(crate) fn clip(s: &str, budget: usize, tail: bool) -> String {
     if cells(s) <= budget {
         return s.to_owned();
     }
@@ -953,8 +988,8 @@ fn clip(s: &str, budget: usize, tail: bool) -> String {
         return ".".repeat(budget);
     }
     let mut remaining = budget - 3;
-    let mut fitting = |ch: &char| {
-        let width = cell_estimate(*ch);
+    let mut fitting = |chunk: &&str| {
+        let width = cells(chunk);
         if width > remaining {
             false
         } else {
@@ -963,20 +998,28 @@ fn clip(s: &str, budget: usize, tail: bool) -> String {
         }
     };
     if tail {
-        let chars: Vec<_> = s.chars().rev().take_while(&mut fitting).collect();
-        format!("...{}", chars.into_iter().rev().collect::<String>())
+        let chunks: Vec<_> = s.graphemes(true).rev().take_while(&mut fitting).collect();
+        format!("...{}", chunks.into_iter().rev().collect::<String>())
     } else {
-        format!("{}...", s.chars().take_while(fitting).collect::<String>())
+        format!(
+            "{}...",
+            s.graphemes(true).take_while(fitting).collect::<String>()
+        )
     }
 }
 
 type Line = Vec<(Attributes, String)>;
 
-fn plain(s: impl Into<String>) -> Line {
+pub(crate) fn plain(s: impl Into<String>) -> Line {
     vec![(Attributes::default(), s.into())]
 }
 
-fn text_line(label: &str, draft: Option<&str>, ghost: Option<&str>, width: usize) -> Line {
+pub(crate) fn text_line(
+    label: &str,
+    draft: Option<&str>,
+    ghost: Option<&str>,
+    width: usize,
+) -> Line {
     let prefix = clip(&clean(label), width.saturating_sub(2) / 2, false);
     let space = width.saturating_sub(cells(&prefix) + 3);
     let mut line = plain(format!("{prefix}: "));
@@ -1141,12 +1184,12 @@ fn size() -> (usize, usize) {
     )
 }
 
-fn quit(key: KeyEvent) -> bool {
+pub(crate) fn quit(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
 }
 
-fn edit(key: KeyEvent, draft: &mut Option<String>, limit: usize) {
+pub(crate) fn edit(key: KeyEvent, draft: &mut Option<String>, limit: usize) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('u' | 'U') if ctrl => *draft = Some(String::new()),
@@ -1166,7 +1209,7 @@ fn edit(key: KeyEvent, draft: &mut Option<String>, limit: usize) {
     }
 }
 
-fn paste(text: &str, draft: &mut Option<String>, limit: usize) -> Result<(), String> {
+pub(crate) fn paste(text: &str, draft: &mut Option<String>, limit: usize) -> Result<(), String> {
     if text.len() > limit.saturating_sub(draft.as_ref().map_or(0, String::len)) {
         return Err(format!("pasted text exceeds the {limit}-byte field limit"));
     }
@@ -1196,20 +1239,20 @@ fn render_form(
     steps: &[FieldId],
     active: usize,
     error: Option<&str>,
+    editor: &Editor<'_>,
+    can_browse: bool,
 ) -> Result<(), String> {
     let (width, height) = screen.size();
     let active_id = steps.get(active).copied();
-    let header = if active_id == Some(0) {
-        plain("--id:")
-    } else {
-        plain(format!(
-            "--id: {}",
-            form.fields[0].confirmed_text().unwrap_or_default()
-        ))
+    let active_is_id = form.id.is_some() && active_id == form.id;
+    let header = match editor {
+        Editor::Provider(alias) => plain(format!("Lookup provider: {alias}")),
+        Editor::Target(_) if active_is_id => plain("--id:"),
+        Editor::Target(_) => plain(format!("--id: {}", form.workflow_id().unwrap_or_default())),
     };
     let mut body = Vec::new();
     let mut focus = 0;
-    for &id in &steps[1..] {
+    for &id in steps.iter().skip(usize::from(form.id.is_some())) {
         let field = &form.fields[id];
         let label = format!("  {}", field.label());
         if active_id == Some(id) {
@@ -1225,43 +1268,54 @@ fn render_form(
     if active_id.is_none() {
         focus = body.len().saturating_sub(1);
     }
-    let footer = if active_id.is_none() {
-        "Enter to start · Esc to edit · Ctrl+C to cancel"
-    } else {
-        "Enter accept · Esc back · Ctrl+C cancel"
+    let footer = match (editor, active_id, can_browse) {
+        (Editor::Provider(_), None, _) => "Enter to fetch candidates · Esc back · Ctrl+C cancel",
+        (Editor::Target(_), None, _) => "Enter to start · Esc to edit · Ctrl+C to cancel",
+        (_, Some(_), true) => "Ctrl+F Browse candidates · Enter accept · Esc back · Ctrl+C cancel",
+        (_, Some(_), false) => "Enter accept · Esc back · Ctrl+C cancel",
     };
+    let errors: Vec<_> = error.into_iter().flat_map(str::lines).take(2).collect();
     // Keep the ID and input heading pinned when the fields exceed the screen.
     // A very small terminal prioritizes the current editor (or confirmation).
     if height < 5 {
         let mut lines = vec![match active_id {
-            Some(0) => field_line(&form.fields[0], "--id", width),
+            Some(id) if active_is_id => field_line(&form.fields[id], "--id", width),
             Some(_) => body.remove(focus),
             None => plain(footer),
         }];
-        if let Some(error) = error.filter(|_| height > 1) {
-            lines.push(plain(error));
+        if height > 1 {
+            lines.extend(errors.iter().take(height - 1).map(|&line| plain(line)));
+            if can_browse && lines.len() < height {
+                lines.push(plain("Ctrl+F Browse candidates"));
+            }
         }
         return screen.draw(&lines, width);
     }
-    let capacity = height - 3 - usize::from(error.is_some());
+    let capacity = height - 3 - errors.len().min(height - 4);
     let start = focus.saturating_add(1).saturating_sub(capacity);
-    if active_id == Some(0) {
+    if let Some(id) = active_id.filter(|_| active_is_id) {
         let mut lines = vec![
             header,
             plain("  > Workflow ID"),
-            field_line(&form.fields[0], "  (top-level) (string)", width),
+            field_line(&form.fields[id], "  (top-level) (string)", width),
         ];
-        if let Some(error) = error {
-            lines.push(plain(format!("Error: {error}")));
-        }
+        lines.extend(
+            errors
+                .iter()
+                .take(height - 4)
+                .map(|line| plain(format!("Error: {line}"))),
+        );
         lines.push(vec![(Attribute::Dim.into(), footer.into())]);
         return screen.draw(&lines, width);
     }
     let mut lines = vec![header, plain("--input:")];
     lines.extend(body.into_iter().skip(start).take(capacity));
-    if let Some(error) = error {
-        lines.push(plain(format!("Error: {error}")));
-    }
+    lines.extend(
+        errors
+            .iter()
+            .take(height - 4)
+            .map(|line| plain(format!("Error: {line}"))),
+    );
     lines.push(vec![(Attribute::Dim.into(), footer.into())]);
     screen.draw(&lines, width)
 }
@@ -1269,7 +1323,7 @@ fn render_form(
 fn summary(form: &Form<'_>) -> Result<(), String> {
     let (width, _) = size();
     let mut out = io::stdout().lock();
-    let id = form.fields[0].confirmed_text().unwrap_or_default();
+    let id = form.workflow_id()?;
     writeln!(
         out,
         "{}",
@@ -1299,9 +1353,54 @@ pub fn run(
     default_id: String,
     schema: &Schema,
     initial: Value,
+    browse: Option<Browse<'_>>,
 ) -> Result<Option<(String, String)>, String> {
     let mut form = Form::new(schema, id, default_id, &initial)?;
     let screen = Screen::enter(Surface::Inline)?;
+    let result = edit_form(&screen, &mut form, Editor::Target(browse.as_ref()))?;
+    drop(screen);
+    match result {
+        FormExit::Submit(raw) => {
+            summary(&form)?;
+            Ok(Some((form.workflow_id()?, raw)))
+        }
+        FormExit::Abort(Some(notice)) => {
+            // Screen is restored before reporting a possibly dispatched lookup.
+            for line in notice.lines() {
+                eprintln!("{}", clean(line));
+            }
+            Ok(None)
+        }
+        FormExit::Abort(None) | FormExit::Back => Ok(None),
+    }
+}
+
+pub struct Browse<'a> {
+    pub mode: &'a Mode,
+    pub target: CandidateTarget,
+    pub provider_alias: &'a str,
+    pub provider_schema: &'a Schema,
+}
+
+enum Editor<'a> {
+    Target(Option<&'a Browse<'a>>),
+    Provider(&'a str),
+}
+
+enum FormExit {
+    Back,
+    Abort(Option<String>),
+    Submit(String),
+}
+
+fn edit_form(screen: &Screen, form: &mut Form<'_>, editor: Editor<'_>) -> Result<FormExit, String> {
+    let binding = match editor {
+        Editor::Target(Some(browse)) => form
+            .candidate_field(&browse.target.field)
+            .map(|id| (id, browse)),
+        _ => None,
+    };
+    let mut lookup_ids = BTreeSet::new();
     let mut steps = form.steps();
     let mut active = steps
         .iter()
@@ -1309,13 +1408,14 @@ pub fn run(
         .unwrap_or(steps.len());
     let mut error = None;
     loop {
+        let browse = binding.filter(|(id, _)| steps.get(active) == Some(id));
         let picker_size = if let Some(&id) = steps.get(active)
             && let field = &form.fields[id]
             && let Kind::Select(choices) = &field.kind
         {
             let index = field.selection.index;
             Some(render_picker(
-                &screen,
+                screen,
                 &field.label(),
                 choices.len(),
                 index,
@@ -1327,18 +1427,98 @@ pub fn run(
                 "back",
             )?)
         } else {
-            render_form(&screen, &form, &steps, active, error.as_deref())?;
+            render_form(
+                screen,
+                form,
+                &steps,
+                active,
+                error.as_deref(),
+                &editor,
+                browse.is_some(),
+            )?;
             None
         };
         match event::read().map_err(|e| e.to_string())? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if quit(key) {
-                    return Ok(None);
+                    return Ok(FormExit::Abort(None));
                 }
                 match key.code {
+                    KeyCode::Char('f' | 'F')
+                        if key.kind == KeyEventKind::Press
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                            && browse.is_some() =>
+                    {
+                        let (field, browse) = browse.expect("candidate field");
+                        let target_id = form.workflow_id()?;
+                        let mut provider = match Form::build_form(
+                            browse.provider_schema,
+                            None,
+                            &Value::Object(Map::new()),
+                        ) {
+                            Ok(form) => form,
+                            Err(e) => {
+                                error = Some(format!("provider input form unavailable: {e}"));
+                                continue;
+                            }
+                        };
+                        let input = match edit_form(
+                            screen,
+                            &mut provider,
+                            Editor::Provider(browse.provider_alias),
+                        )? {
+                            FormExit::Submit(raw) => raw,
+                            FormExit::Back => {
+                                error = None;
+                                continue;
+                            }
+                            abort @ FormExit::Abort(_) => return Ok(abort),
+                        };
+                        let lookup_id = loop {
+                            let id = format!("{CANDIDATE_ID_PREFIX}{}", command::new_id());
+                            if id != target_id && lookup_ids.insert(id.clone()) {
+                                break id;
+                            }
+                        };
+                        let result = candidates::fetch(
+                            browse.mode,
+                            &browse.target,
+                            &target_id,
+                            &lookup_id,
+                            input,
+                            |status| {
+                                let (width, height) = screen.size();
+                                let lines = [
+                                    plain(status),
+                                    plain(format!("Lookup ID: {lookup_id}")),
+                                    plain("Esc back · Ctrl+C cancel form"),
+                                ];
+                                screen.draw(&lines[..height.min(lines.len())], width)
+                            },
+                        )?;
+                        match result {
+                            candidates::Lookup::Rows(rows) => match picker::pick(screen, rows)? {
+                                picker::Pick::Selected(value) => {
+                                    match form.fields[field].parse_draft(Some(&value)) {
+                                        Ok(_) => {
+                                            form.fields[field].draft = Some(value);
+                                            error = None;
+                                        }
+                                        Err(e) => error = Some(e),
+                                    }
+                                }
+                                picker::Pick::Back => error = None,
+                                picker::Pick::Abort => return Ok(FormExit::Abort(None)),
+                            },
+                            candidates::Lookup::Back(notice) => error = Some(notice),
+                            candidates::Lookup::Abort(notice) => {
+                                return Ok(FormExit::Abort(Some(notice)));
+                            }
+                        }
+                    }
                     KeyCode::Esc => {
                         if active == 0 {
-                            return Ok(None);
+                            return Ok(FormExit::Back);
                         }
                         active -= 1;
                         error = None;
@@ -1360,12 +1540,15 @@ pub fn run(
                                 Err(e) => error = Some(e),
                             }
                         } else {
-                            match form.submission() {
-                                Ok(result) => {
-                                    drop(screen);
-                                    summary(&form)?;
-                                    return Ok(Some(result));
-                                }
+                            if form.workflow_id().is_ok_and(|id| lookup_ids.contains(&id)) {
+                                error = Some(
+                                    "target ID must differ from the lookup IDs used by this form"
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            match form.encode_input() {
+                                Ok(result) => return Ok(FormExit::Submit(result)),
                                 Err(e) => error = Some(e),
                             }
                         }
@@ -1378,7 +1561,11 @@ pub fn run(
                             {
                                 field.selection.move_by(key.code, choices.len(), page_size);
                             } else {
-                                edit(key, &mut field.draft, if id == 0 { 255 } else { MAX_BYTES });
+                                edit(
+                                    key,
+                                    &mut field.draft,
+                                    if form.id == Some(id) { 255 } else { MAX_BYTES },
+                                );
                             }
                             error = None;
                         }
@@ -1392,7 +1579,7 @@ pub fn run(
                         error = paste(
                             &text,
                             &mut field.draft,
-                            if id == 0 { 255 } else { MAX_BYTES },
+                            if form.id == Some(id) { 255 } else { MAX_BYTES },
                         )
                         .err();
                     }
@@ -1515,6 +1702,30 @@ mod tests {
     use boreal_common::input::json;
 
     #[test]
+    fn input_only_editor_has_no_workflow_id_and_runs_schema_validation() {
+        let empty = Schema::new(json!({"type":"object","properties":{}})).unwrap();
+        let form = Form::build_form(&empty, None, &json!({})).unwrap();
+        assert!(form.steps().is_empty());
+        assert!(form.workflow_id().is_err());
+        assert_eq!(form.encode_input().unwrap(), "{}");
+
+        let schema = Schema::new(json!({
+            "type":"object", "required":["source"],
+            "properties":{"source":{"type":"string","pattern":"^ +café +$"}}
+        }))
+        .unwrap();
+        let mut form = Form::build_form(&schema, None, &json!({})).unwrap();
+        assert!(form.encode_input().is_err());
+        let id = form.steps()[0];
+        let field = &mut form.fields[id];
+        assert!(field.parse_draft(Some("café")).is_err());
+        field.draft = Some("  café  ".into());
+        field.accept().unwrap();
+        assert_eq!(form.encode_input().unwrap(), r#"{"source":"  café  "}"#);
+        assert_eq!(clip("e\u{301}abc好", 4, false), "e\u{301}...");
+    }
+
+    #[test]
     fn schema_order_prefill_and_tagged_payload() {
         let schema = Schema::new(json!({
             "type": "object", "required": ["z", "nested", "a"],
@@ -1560,7 +1771,7 @@ mod tests {
         form.fields[payload].accept().unwrap();
         form.fields[steps[3]].accept().unwrap();
         assert_eq!(
-            form.submission().unwrap(),
+            (form.workflow_id().unwrap(), form.encode_input().unwrap()),
             (
                 "wf".into(),
                 r#"{"z":18446744073709551615,"nested":{"left":{"Float":1.5}},"a":false}"#.into()

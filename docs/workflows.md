@@ -17,7 +17,8 @@ run example --id job-42
 ```
 
 Forms and choice lists open below the command without clearing earlier output.
-The form asks for input and shows a summary. Nothing starts until you confirm.
+The form asks for input and shows a summary. The target starts only after final
+confirmation.
 Press Enter to accept a default, Esc to edit a previous answer, or Ctrl+C to
 abandon the form without printing the draft. In a choice list, Up/Down moves
 the selection and Left/Right changes pages. Field help comes from the Rust
@@ -48,6 +49,25 @@ private runs Bob started on another account's worker. For a specific execution,
 append `/bob` to its ID, as in `result job-42/bob`. The final slash separates
 the owner, so if an ID contains a slash, always append the owner explicitly:
 `result suite/job-42/alice` looks up the ID `suite/job-42` in Alice's account.
+
+### Browse field candidates
+
+If a field offers **Ctrl+F Browse candidates**, you can still type it manually.
+Ctrl+F opens a separate form for the lookup workflow. Press Enter to fetch
+after completing that form, even when it has no fields. This starts only the
+lookup, with a separate `boreal-lookup-…` workflow ID.
+
+Type to search without case sensitivity. An optional label is shown instead
+of the raw value, but both match the query. Use Up/Down or Ctrl+P/Ctrl+N to
+move. Enter fills the field with the exact selected value; review it and press
+Enter again to accept the field. The target still requires final confirmation.
+
+Esc leaves the picker or lookup wait without changing your draft; Ctrl+C
+abandons the target form. Neither cancels a dispatched lookup. If the wait
+times out, returns no candidates, or fails, continue manually or explicitly
+try browsing again. An unknown start may still have reached Temporal; use the
+lookup ID to identify it. The UI does not retry starts automatically. Scripts,
+`--input-json` (including `-`), and `--no-ask` bypass browsing entirely.
 
 ### Navigate the live view
 

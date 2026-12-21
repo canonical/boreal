@@ -1,8 +1,10 @@
+mod candidates;
 mod client;
 mod command;
 mod follow;
 mod form;
 mod history;
+mod picker;
 mod tui;
 mod workflow_completion;
 
@@ -438,7 +440,11 @@ fn choose_account(ctx: &Context, writable: bool) -> Result<Option<String>, Strin
     )
 }
 
-fn complete_launch(mut launch: Launch, ctx: &Context) -> Result<Option<Action>, String> {
+fn complete_launch(
+    mut launch: Launch,
+    ctx: &Context,
+    mode: &Mode,
+) -> Result<Option<Action>, String> {
     let owner = match launch.owner.as_ref() {
         Some(owner) => owner.clone(),
         None => match choose_account(ctx, true)? {
@@ -476,21 +482,41 @@ fn complete_launch(mut launch: Launch, ctx: &Context) -> Result<Option<Action>, 
     let workflow = package
         .select(launch.workflow.as_deref())
         .map_err(|e| e.detail())?;
-    launch.owner = Some(owner);
-    launch.worker = Some(worker);
     if launch.input_json.is_none() {
         let initial = input::Value::Object(Default::default());
         let default_id = launch
             .id
             .as_ref()
             .map_or_else(command::new_id, Clone::clone);
-        let Some((id, raw)) = form::run(launch.id, default_id, workflow.input_schema(), initial)?
+        let browse = workflow.candidate_field().and_then(|field| {
+            let (alias, provider) = package.candidate_provider(workflow, field)?;
+            Some(form::Browse {
+                mode,
+                target: boreal_common::wire::CandidateTarget {
+                    owner: owner.clone(),
+                    worker: worker.clone(),
+                    workflow: launch.workflow.clone(),
+                    field: field.to_owned(),
+                },
+                provider_alias: alias,
+                provider_schema: provider.input_schema(),
+            })
+        });
+        let Some((id, raw)) = form::run(
+            launch.id,
+            default_id,
+            workflow.input_schema(),
+            initial,
+            browse,
+        )?
         else {
             return Ok(None);
         };
         launch.id = Some(id);
         launch.input_json = Some(raw);
     }
+    launch.owner = Some(owner);
+    launch.worker = Some(worker);
     ctx.prepare_run(launch, false).map(Some)
 }
 
@@ -512,7 +538,7 @@ fn choose_workflow_id(ctx: &Context, mode: &Mode, owner: &str) -> Result<Option<
 
 fn complete_action(action: Action, ctx: &Context, mode: &Mode) -> Result<Option<Action>, String> {
     match action {
-        Action::Prompt(Missing::Run(launch)) => complete_launch(launch, ctx),
+        Action::Prompt(Missing::Run(launch)) => complete_launch(launch, ctx, mode),
         Action::Prompt(Missing::Target { kind, owner, id }) => {
             let owner = match owner {
                 Some(owner) => owner,

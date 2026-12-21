@@ -529,7 +529,22 @@ def main():
         schema_dir.chmod(0o755)
         schema_yaml = schema_dir / "schema.yaml"
         schema_yaml.write_text(
-            "greet:\n  workflow: DemoWorkflow\n  args:\n  - name: name\n    type: string\n",
+            "greet:\n  workflow: DemoWorkflow\n  args:\n  - name: name\n    type: string\n"
+            """tools:
+  default_workflow: restore
+  workflows:
+    restore:
+      workflow: RestoreWorkflow
+      input_schema: |-
+        {"type":"object","required":["source"],"properties":{"source":{"type":"string"}}}
+      input_candidates:
+        field: source
+        provider: list-builds
+    list-builds:
+      workflow: ListBuilds
+      input_schema: |-
+        {"type":"object","properties":{},"additionalProperties":false}
+""",
             encoding="utf-8",
         )
         schema_yaml.chmod(0o444)
@@ -541,7 +556,8 @@ def main():
         schemas_yaml.chmod(0o400)
         perms_yaml = etc_dir / "users" / "alice" / "perms.yaml"
         perms_yaml.write_text(
-            "user: alice\npermissions: {read: false, write: false}\nworkers:\n  greet:\n    package: greet\n    permissions: {read: false, write: false}\n",
+            "user: alice\npermissions: {read: false, write: false}\nworkers:\n  greet:\n    package: greet\n    permissions: {read: false, write: false}\n"
+            "  tools:\n    package: tools\n    permissions: {read: false, write: false}\n",
             encoding="utf-8",
         )
         perms_yaml.chmod(0o400)
@@ -610,6 +626,46 @@ def main():
                 run_req: b"\x02" + owner + worker + wire_str(b"DemoWorkflow") + workflow_id + run_id,
                 result_req: running,
             }
+            lookup_starts = []
+            lookup_results = []
+            target_runs = []
+            lookup_mode = "normal"
+            blocked_start = threading.Event()
+            release_start = threading.Event()
+            target_value = "  café:recovery-42  "
+            target_wire = wire_str(b"picked-target")
+            tools = wire_str(b"tools")
+            candidate_target = owner + tools + b"\x00" + wire_str(b"source")
+            candidate_rows = [(None, b"plain:recovery"), ("Build B — recovery".encode(), target_value.encode())]
+            candidate_rows += [(None, f"extra-{i:02}".encode()) for i in range(24)]
+            rows_reply = b"\x10" + struct.pack(">I", len(candidate_rows)) + b"".join(
+                (b"\x00" if label is None else b"\x01" + wire_str(label)) + wire_str(value)
+                for label, value in candidate_rows
+            )
+
+            def dynamic_reply(req):
+                if req.startswith(b"\x0e" + candidate_target + target_wire):
+                    lookup_wire = req[len(b"\x0e" + candidate_target + target_wire):-len(wire_str(b"{}"))]
+                    assert req.endswith(wire_str(b"{}")) and lookup_wire[4:].startswith(b"boreal-lookup-")
+                    assert lookup_wire not in lookup_starts
+                    lookup_starts.append(lookup_wire)
+                    if lookup_mode == "block":
+                        blocked_start.set()
+                        release_start.wait(5)
+                    if lookup_mode == "unsupported":
+                        return b"\x09\x02" + wire_str(b"unknown Request tag")
+                    return b"\x0e" + run_id
+                if lookup_starts and req == b"\x0f" + candidate_target + lookup_starts[-1] + run_id:
+                    lookup_results.append(req)
+                    if lookup_mode == "empty":
+                        return b"\x10\x00\x00\x00\x00"
+                    # Check a pending response before showing the picker.
+                    return b"\x0f" if lookup_results.count(req) == 1 else rows_reply
+                if req.startswith(b"\x0c" + owner + tools + target_wire + b"\x00"):
+                    offset = len(b"\x0c" + owner + tools + target_wire + b"\x00")
+                    target_runs.append(json.loads(req[offset + 4:]))
+                    return b"\x02" + owner + tools + wire_str(b"RestoreWorkflow") + target_wire + run_id
+                return replies.get(req)
 
             def serve_broker():
                 while not stop_server.is_set():
@@ -624,11 +680,14 @@ def main():
                         if len(hdr) == 4:
                             (plen,) = struct.unpack(">I", hdr)
                             req = reader.read(plen)
-                            body = replies.get(req)
+                            body = dynamic_reply(req)
                             if req == result_req:
                                 result_checked.set()
                             if body is not None:
-                                conn.sendall(struct.pack(">I", len(body)) + body)
+                                try:
+                                    conn.sendall(struct.pack(">I", len(body)) + body)
+                                except BrokenPipeError:
+                                    pass  # The cancelled shell may already have exited.
 
             thread = threading.Thread(target=serve_broker, daemon=True)
             thread.start()
@@ -719,6 +778,104 @@ def main():
                 replies[result_req] = running
                 result_checked.clear()
                 run_rc_pty_session("edit_mode: emacs\n", verify_follow_interrupt)
+
+                def verify_candidates(fd, expect):
+                    nonlocal lookup_mode
+                    command = b"run tools --id picked-target\r"
+                    browse = b"Ctrl+F Browse candidates"
+                    expect(ok_arrow)
+                    os.write(fd, command)
+                    expect(browse)
+                    os.write(fd, b"keep-manual\x06")
+                    first = expect(b"Lookup provider: list-builds", b"Enter to fetch candidates")
+                    assert_inline(first)
+                    assert not lookup_starts and not target_runs
+
+                    lookup_mode = "unsupported"
+                    os.write(fd, b"\r")
+                    expect(b"broker does not support candidate browsing", b"keep-manual", browse)
+                    assert len(lookup_starts) == 1 and not lookup_results and not target_runs
+
+                    lookup_mode = "empty"
+                    os.write(fd, b"\x06")
+                    expect(b"Enter to fetch candidates")
+                    os.write(fd, b"\r")
+                    expect(b"no candidates returned", b"keep-manual", browse)
+                    assert not target_runs
+
+                    def show_picker():
+                        os.write(fd, b"\x06")
+                        expect(b"Enter to fetch candidates")
+                        os.write(fd, b"\r")
+                        return expect(b"plain:recovery", "Build B — recovery".encode(), "█".encode())
+
+                    lookup_mode = "normal"
+                    first = show_picker()
+                    assert_inline(first)
+                    assert target_value.encode() not in first, first
+                    os.write(fd, b"\x0e")  # Ctrl+N
+                    expect("\x1b[7m› Build B — recovery".encode())
+                    os.write(fd, b"\x10")  # Ctrl+P
+                    expect("\x1b[7m› plain:recovery".encode())
+                    os.write(fd, b"\x1b[B")  # Down
+                    expect("\x1b[7m› Build B — recovery".encode())
+                    os.write(fd, b"\x1b[A")  # Up
+                    expect("\x1b[7m› plain:recovery".encode())
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 80, 0, 0))
+                    os.write(fd, b"\x0e")  # Repaint on PTYs without a foreground group.
+                    large = expect(b"extra-23", "\x1b[7m› Build B — recovery".encode())
+                    assert "█".encode() not in large and "│".encode() not in large, large
+
+                    os.write(fd, b"does-not-match")
+                    expect(b"No matches")
+                    os.write(fd, b"\r")
+                    expect(b"No matches")
+                    assert not target_runs
+                    os.write(fd, b"\x1b")
+                    expect(b"keep-manual", browse)
+
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                    show_picker()
+                    os.write(fd, "CAFÉ\r".encode())  # Match hidden value, not the label.
+                    expect(target_value.encode(), browse)
+                    assert not target_runs
+                    os.write(fd, b"\r")
+                    expect(b"Enter to start")
+                    assert not target_runs
+                    os.write(fd, b"\r")
+                    assert_inline_exit(expect(b"started RestoreWorkflow 'picked-target'", ok_arrow))
+                    assert target_runs == [{"source": target_value}], target_runs
+
+                    lookup_mode = "block"
+                    os.write(fd, command)
+                    expect(browse)
+                    os.write(fd, b"\x06")
+                    expect(b"Enter to fetch candidates")
+                    os.write(fd, b"\r")
+                    expect(b"Starting lookup", b"Lookup ID: boreal-lookup-")
+                    assert blocked_start.wait(2)
+                    try:
+                        start = time.monotonic()
+                        os.write(fd, b"\x03")
+                        assert_inline_exit(expect(b"start unknown; lookup may still run", ok_arrow))
+                        assert time.monotonic() - start < 3, "abort waited for the blocked broker"
+                    finally:
+                        release_start.set()
+                    assert len(lookup_starts) == 5 and len(target_runs) == 1
+
+                run_rc_pty_session("edit_mode: emacs\n", verify_candidates)
+
+                scripted = subprocess.run(
+                    [*sys.argv[1:], "-c", "run tools --id picked-target --input-json -"],
+                    input=b'{"source":"manual script"}', capture_output=True, env=env, check=True, timeout=5,
+                )
+                assert b"started RestoreWorkflow 'picked-target'" in scripted.stdout
+                assert len(lookup_starts) == 5 and target_runs[-1] == {"source": "manual script"}
+                no_ask = subprocess.run(
+                    [*sys.argv[1:], "-c", "run tools --id picked-target --no-ask"],
+                    capture_output=True, env=env, timeout=5,
+                )
+                assert no_ask.returncode != 0 and len(target_runs) == 2 and len(lookup_starts) == 5
             finally:
                 stop_server.set()
                 srv.close()
@@ -730,7 +887,7 @@ def main():
             schema_yaml.chmod(0o600)
             perms_yaml.chmod(0o600)
 
-    print("PTY prompt, editing, history, forms, pickers, messaging, follow, and secrets: passed")
+    print("PTY prompt, editing, history, forms, candidate lookups, pickers, messaging, follow, and secrets: passed")
 
 
 if __name__ == "__main__":
