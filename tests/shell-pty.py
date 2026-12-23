@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import pty
+import re
 import select
 import signal
 import socket
@@ -16,6 +17,8 @@ import tempfile
 import termios
 import threading
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 
 def assert_inline(data):
@@ -29,9 +32,49 @@ def assert_inline_exit(data):
     assert b"\x1b[?2004l\x1b[0m\r\x1b[J\x1b[?25h" in data, data
 
 
+def require_no_lab_catalog():
+    # The shell prefers a system catalog over all test overrides. Reject even
+    # a dangling symlink or an uncheckable path instead of assuming it's absent.
+    try:
+        pathlib.Path("/etc/boreal").lstat()
+    except FileNotFoundError:
+        return
+    except OSError as err:
+        raise SystemExit(f"shell-pty: cannot verify that /etc/boreal is absent: {err}") from err
+    raise SystemExit("shell-pty: refusing to run while /etc/boreal exists; use a development host")
+
+
+def run_interactive(command, env):
+    print(
+        "Boreal picker preview: fixture data and a fake broker; no real workflows start.\n"
+        "Enter: run tools --id picked-target\n"
+        "Press Ctrl+F, then Enter to fetch. Type café to search, or use ↑/↓ to move.\n"
+        "Enter fills the field; press Enter twice more to accept and simulate a start.\n"
+        "Esc goes back, Ctrl+C cancels the form, and exit leaves the preview.",
+        flush=True,
+    )
+    # Keep the child in the foreground terminal group. A caught (not ignored)
+    # SIGINT handler resets on exec, so only the parent stays out of Ctrl+C.
+    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        result = subprocess.run(command, env=env)
+    except OSError as err:
+        raise SystemExit(f"shell-pty: cannot launch {command[0]}: {err}") from err
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    return 128 - result.returncode if result.returncode < 0 else result.returncode
+
+
 def main():
-    if len(sys.argv) < 2:
-        raise SystemExit("usage: python3 tests/shell-pty.py SHELL_COMMAND [ARG ...]")
+    shell_command = sys.argv[1:]
+    interactive = shell_command[:1] == ["--interactive"]
+    if interactive:
+        shell_command = shell_command[1:]
+    if not shell_command:
+        raise SystemExit("usage: python3 tests/shell-pty.py [--interactive] SHELL_COMMAND [ARG ...]")
+    if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise SystemExit("shell-pty: --interactive requires a terminal on stdin and stdout")
+    require_no_lab_catalog()
 
     preferred_tmp = pathlib.Path("/tmp/opencode")
     tmp_dir = preferred_tmp if preferred_tmp.is_dir() else None
@@ -41,19 +84,22 @@ def main():
         base_env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith("SSH_")
+            if not k.startswith(("SSH_", "BOREAL_TEST_"))
         }
         env = {
             **base_env,
-            "TERM": "xterm-256color",
             "HOME": tmp,
             "BOREAL_TEST_HOME": tmp,
         }
+        if interactive:
+            with live_fixture(tmp_path, env) as live_env, fake_broker(live_env):
+                return run_interactive(shell_command, live_env)
+        env["TERM"] = "xterm-256color"
 
         # Unsupported SSH -c commands and inline secret args must fail closed.
         for bad_cmd in ["/bin/sh", "sftp-server", "workers", "secrets set tok inline"]:
             res = subprocess.run(
-                [*sys.argv[1:], "-c", bad_cmd],
+                [*shell_command, "-c", bad_cmd],
                 input=b"data",
                 capture_output=True,
                 env=env,
@@ -62,7 +108,7 @@ def main():
 
         # Non-interactive stdin secret upload writes 0700 dir + 0600 file without echoing value.
         piped = subprocess.run(
-            [*sys.argv[1:], "-c", "secrets set piped_item"],
+            [*shell_command, "-c", "secrets set piped_item"],
             input=b"non-echoed-test-payload",
             capture_output=True,
             env=env,
@@ -77,23 +123,26 @@ def main():
 
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        process = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, env=env)
+        # Crossterm prefers /dev/tty for size; don't let it see the runner's terminal.
+        process = subprocess.Popen(
+            shell_command, stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True
+        )
         os.close(slave)
 
-        def wait_for(*needles):
+        def wait_until(expected, matches):
             data = bytearray()
             deadline = time.monotonic() + 10
             cursor_replies = 0
-            while not all(needle in data for needle in needles):
+            while not matches(data):
                 timeout = deadline - time.monotonic()
                 if timeout <= 0 or not select.select([master], [], [], timeout)[0]:
-                    raise AssertionError(f"missing {needles!r} in {bytes(data)!r}")
+                    raise AssertionError(f"missing {expected!r} in {bytes(data)!r}")
                 try:
                     chunk = os.read(master, 8192)
                 except OSError as err:
-                    raise AssertionError(f"shell closed before {needles!r}: {bytes(data)!r}") from err
+                    raise AssertionError(f"shell closed before {expected!r}: {bytes(data)!r}") from err
                 if not chunk:
-                    raise AssertionError(f"shell closed before {needles!r}: {bytes(data)!r}")
+                    raise AssertionError(f"shell closed before {expected!r}: {bytes(data)!r}")
                 data.extend(chunk)
                 # Crossterm asks the terminal for its cursor position; the PTY
                 # is not a terminal emulator, so answer the query ourselves.
@@ -102,6 +151,9 @@ def main():
                     os.write(master, b"\x1b[1;1R")
                 cursor_replies = requests
             return bytes(data)
+
+        def wait_for(*needles):
+            return wait_until(needles, lambda data: all(needle in data for needle in needles))
 
         ok_arrow = "\x1b[1;32m❯\x1b[0m ".encode()
         err_arrow = "\x1b[1;31m❯\x1b[0m ".encode()
@@ -295,10 +347,15 @@ def main():
             os.write(master, b"run greet --id inline-confirmed\r")
             assert_inline(wait_for(b"\x1b[?2004h", b"Recipient name", form_id))
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 4, 80, 0, 0))
+            # The isolated PTY has no foreground group to receive SIGWINCH.
             os.kill(process.pid, signal.SIGWINCH)
-            compact = wait_for(b"\r\x1b[J", b"name (string): ")
-            assert_inline(compact)
-            assert b"--input:" not in compact
+            # Full-height frames reserve rows immediately after the clear.
+            # Wait for the complete one-line repaint and inspect it alone.
+            compact_frame = re.compile(rb"\r\x1b\[J[^\r\n]*  name \(string\): [^\r\n]*\r")
+            compact_output = wait_until(compact_frame.pattern, compact_frame.search)
+            assert_inline(compact_output)
+            compact = compact_frame.search(compact_output).group()
+            assert b"--input:" not in compact, compact
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             os.kill(process.pid, signal.SIGWINCH)
             assert_inline(wait_for(b"Recipient name", form_id))
@@ -379,7 +436,8 @@ def main():
             rc_master, rc_slave = pty.openpty()
             fcntl.ioctl(rc_slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             proc = subprocess.Popen(
-                sys.argv[1:], stdin=rc_slave, stdout=rc_slave, stderr=rc_slave, env=env
+                shell_command, stdin=rc_slave, stdout=rc_slave, stderr=rc_slave, env=env,
+                start_new_session=True,
             )
             os.close(rc_slave)
 
@@ -516,66 +574,10 @@ def main():
 
         # Standalone mock-broker harness (live mode without VM): verify alice@demo-lab,
         # live running count + draining badge, and silent fallback when broker is offline.
-        etc_dir = tmp_path / "etc-boreal"
-        (etc_dir / "users" / "alice").mkdir(parents=True)
-        etc_dir.chmod(0o700)
-        (etc_dir / "users").chmod(0o700)
-        (etc_dir / "users" / "alice").chmod(0o700)
-        version_file = etc_dir / "version"
-        version_file.write_text("0.2.0\n", encoding="utf-8")
-        version_file.chmod(0o400)
-        schema_dir = tmp_path / "schema"
-        schema_dir.mkdir()
-        schema_dir.chmod(0o755)
-        schema_yaml = schema_dir / "schema.yaml"
-        schema_yaml.write_text(
-            "greet:\n  workflow: DemoWorkflow\n  args:\n  - name: name\n    type: string\n"
-            """tools:
-  default_workflow: restore
-  workflows:
-    restore:
-      workflow: RestoreWorkflow
-      input_schema: |-
-        {"type":"object","required":["source"],"properties":{"source":{"type":"string"}}}
-      input_candidates:
-        field: source
-        provider: list-builds
-    list-builds:
-      workflow: ListBuilds
-      input_schema: |-
-        {"type":"object","properties":{},"additionalProperties":false}
-""",
-            encoding="utf-8",
-        )
-        schema_yaml.chmod(0o444)
-        schemas_yaml = etc_dir / "schemas.yaml"
-        schemas_yaml.write_text(
-            f"directories:\n  - {schema_dir}\n",
-            encoding="utf-8",
-        )
-        schemas_yaml.chmod(0o400)
-        perms_yaml = etc_dir / "users" / "alice" / "perms.yaml"
-        perms_yaml.write_text(
-            "user: alice\npermissions: {read: false, write: false}\nworkers:\n  greet:\n    package: greet\n    permissions: {read: false, write: false}\n"
-            "  tools:\n    package: tools\n    permissions: {read: false, write: false}\n",
-            encoding="utf-8",
-        )
-        perms_yaml.chmod(0o400)
-
-        try:
+        with live_fixture(tmp_path, env) as env:
             (tmp_path / ".borealrc").unlink(missing_ok=True)
-            sock_path = tmp_path / "broker.sock"
-            live_env = {
-                **env,
-                "BOREAL_TEST_ETC_DIR": str(etc_dir),
-                "BOREAL_TEST_CALLER": "alice",
-                "BOREAL_TEST_HOSTNAME": "demo-lab",
-                "BOREAL_TEST_BROKER_SOCKET": str(sock_path),
-            }
 
             # 1) No broker status or deployed revision; the legacy version is not shown.
-            orig_env = env
-            env = live_env
             def verify_offline_broker(_, expect):
                 out = expect(
                     b"Boreal lab shell (alice)",
@@ -591,107 +593,7 @@ def main():
             run_rc_pty_session("edit_mode: emacs\n", verify_offline_broker)
 
             # 2) Mock Unix-socket broker serves prompt summaries, messages, and results.
-            stop_server = threading.Event()
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(sock_path))
-            srv.listen(4)
-            srv.settimeout(0.2)
-
-            def wire_str(value):
-                return struct.pack(">I", len(value)) + value
-
-            def send_message_req(kind, name, payload=None):
-                return (
-                    b"\x0d" + wire_str(b"alice") + wire_str(b"suite/job")
-                    + bytes([kind]) + wire_str(name)
-                    + (b"\x00" if payload is None else b"\x01" + wire_str(payload))
-                )
-
-            owner = wire_str(b"alice")
-            worker = wire_str(b"greet")
-            workflow_id = wire_str(b"suite/follow")
-            run_id = wire_str(b"fixture-run")
-            payload = b'{"name":"Alice"}'
-            run_req = b"\x0c" + owner + worker + workflow_id + b"\x00" + wire_str(payload)
-            result_req = b"\x05" + owner + workflow_id
-            running = b"\x05\x02" + run_id
-            result_checked = threading.Event()
-            progress = b'{"status":"waiting","candidates":[{"id":1}]}'
-            replies = {
-                b"\x09": b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01",
-                send_message_req(1, b"select-image", b"1"): b"\x0c",
-                send_message_req(2, b"progress"): b"\x0d" + wire_str(progress),
-                send_message_req(3, b"set_label", b'"reviewed"\n'): b"\x0d" + wire_str(b'"reviewed"'),
-                send_message_req(3, b"missing"): b"\x09\x03" + wire_str(b"handler not found"),
-                run_req: b"\x02" + owner + worker + wire_str(b"DemoWorkflow") + workflow_id + run_id,
-                result_req: running,
-            }
-            lookup_starts = []
-            lookup_results = []
-            target_runs = []
-            lookup_mode = "normal"
-            blocked_start = threading.Event()
-            release_start = threading.Event()
-            target_value = "  café:recovery-42  "
-            target_wire = wire_str(b"picked-target")
-            tools = wire_str(b"tools")
-            candidate_target = owner + tools + b"\x00" + wire_str(b"source")
-            candidate_rows = [(None, b"plain:recovery"), ("Build B — recovery".encode(), target_value.encode())]
-            candidate_rows += [(None, f"extra-{i:02}".encode()) for i in range(24)]
-            rows_reply = b"\x10" + struct.pack(">I", len(candidate_rows)) + b"".join(
-                (b"\x00" if label is None else b"\x01" + wire_str(label)) + wire_str(value)
-                for label, value in candidate_rows
-            )
-
-            def dynamic_reply(req):
-                if req.startswith(b"\x0e" + candidate_target + target_wire):
-                    lookup_wire = req[len(b"\x0e" + candidate_target + target_wire):-len(wire_str(b"{}"))]
-                    assert req.endswith(wire_str(b"{}")) and lookup_wire[4:].startswith(b"boreal-lookup-")
-                    assert lookup_wire not in lookup_starts
-                    lookup_starts.append(lookup_wire)
-                    if lookup_mode == "block":
-                        blocked_start.set()
-                        release_start.wait(5)
-                    if lookup_mode == "unsupported":
-                        return b"\x09\x02" + wire_str(b"unknown Request tag")
-                    return b"\x0e" + run_id
-                if lookup_starts and req == b"\x0f" + candidate_target + lookup_starts[-1] + run_id:
-                    lookup_results.append(req)
-                    if lookup_mode == "empty":
-                        return b"\x10\x00\x00\x00\x00"
-                    # Check a pending response before showing the picker.
-                    return b"\x0f" if lookup_results.count(req) == 1 else rows_reply
-                if req.startswith(b"\x0c" + owner + tools + target_wire + b"\x00"):
-                    offset = len(b"\x0c" + owner + tools + target_wire + b"\x00")
-                    target_runs.append(json.loads(req[offset + 4:]))
-                    return b"\x02" + owner + tools + wire_str(b"RestoreWorkflow") + target_wire + run_id
-                return replies.get(req)
-
-            def serve_broker():
-                while not stop_server.is_set():
-                    try:
-                        conn, _ = srv.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    with conn, conn.makefile("rb") as reader:
-                        hdr = reader.read(4)
-                        if len(hdr) == 4:
-                            (plen,) = struct.unpack(">I", hdr)
-                            req = reader.read(plen)
-                            body = dynamic_reply(req)
-                            if req == result_req:
-                                result_checked.set()
-                            if body is not None:
-                                try:
-                                    conn.sendall(struct.pack(">I", len(body)) + body)
-                                except BrokenPipeError:
-                                    pass  # The cancelled shell may already have exited.
-
-            thread = threading.Thread(target=serve_broker, daemon=True)
-            thread.start()
-            try:
+            with fake_broker(env) as fixture:
                 def verify_live_summary(fd, expect):
                     expect(
                         "\x1b[36malice\x1b[0m on \x1b[35m󰇅 demo-lab\x1b[0m".encode(),
@@ -710,12 +612,12 @@ def main():
                 run_rc_pty_session("edit_mode: emacs\n", verify_live_summary)
 
                 for args, stdin, stdout in [
-                    ("query suite/job/alice progress", b"", progress + b"\n"),
+                    ("query suite/job/alice progress", b"", fixture.progress + b"\n"),
                     ("signal suite/job/alice select-image 1", b"", b"Signal accepted.\n"),
                     ("update suite/job/alice set_label --input-json -", b'"reviewed"\n', b'"reviewed"\n'),
                 ]:
                     result = subprocess.run(
-                        [*sys.argv[1:], "-c", f"send-message {args}"],
+                        [*shell_command, "-c", f"send-message {args}"],
                         input=stdin, capture_output=True, env=env, check=True, timeout=5,
                     )
                     assert result.stdout == stdout and result.stderr == b"", result
@@ -725,28 +627,28 @@ def main():
                     ("signal suite/job/alice notify --input-json -", b"private-value", b"invalid JSON input"),
                 ]:
                     result = subprocess.run(
-                        [*sys.argv[1:], "-c", f"send-message {args}"],
+                        [*shell_command, "-c", f"send-message {args}"],
                         input=stdin, capture_output=True, env=env, timeout=5,
                     )
                     assert result.returncode != 0 and result.stdout == b"", result
                     assert error in result.stderr and b"private-value" not in result.stderr, result
 
-                run_command = f"run greet --id suite/follow --input-json '{payload.decode()}'"
+                run_command = f"run greet --id suite/follow --input-json '{fixture.payload.decode()}'"
                 started = b"started DemoWorkflow 'suite/follow' on greet/alice (run ID: fixture-run)\n"
                 plain = subprocess.run(
-                    [*sys.argv[1:], "-c", run_command], capture_output=True, env=env, check=True, timeout=5,
+                    [*shell_command, "-c", run_command], capture_output=True, env=env, check=True, timeout=5,
                 )
-                assert plain.stdout == started and plain.stderr == b"" and not result_checked.is_set(), plain
+                assert plain.stdout == started and plain.stderr == b"" and not fixture.result_checked.is_set(), plain
 
                 with subprocess.Popen(
-                    [*sys.argv[1:], "-c", f"{run_command} --follow"],
+                    [*shell_command, "-c", f"{run_command} --follow"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                 ) as follower:
                     try:
                         assert select.select([follower.stdout], [], [], 5)[0], "missing start acknowledgment"
                         assert os.read(follower.stdout.fileno(), 4096) == started
-                        assert result_checked.wait(5) and follower.poll() is None
-                        replies[result_req] = b"\x05\x01" + run_id + wire_str(b"Hello Alice")
+                        assert fixture.result_checked.wait(5) and follower.poll() is None
+                        fixture.replies[fixture.result_req] = b"\x05\x01" + fixture.run_id + wire_str(b"Hello Alice")
                         stdout, stderr = follower.communicate(timeout=5)
                         assert follower.returncode == 0 and stderr == b""
                         assert stdout == b"completed (run ID: fixture-run):\nHello Alice\n", stdout
@@ -755,14 +657,14 @@ def main():
                             follower.kill()
 
                 for reply, error in [
-                    (b"\x05\x03" + run_id + wire_str(b"failed") + wire_str(b"fixture failure"), b"fixture failure"),
+                    (b"\x05\x03" + fixture.run_id + wire_str(b"failed") + wire_str(b"fixture failure"), b"fixture failure"),
                     (b"\x05\x01" + wire_str(b"different-run") + wire_str(b"wrong output"), b"different run"),
                     (b"\x09\x01" + wire_str(b"lacks read access"), b"lacks read access"),
                 ]:
-                    replies[result_req] = reply
+                    fixture.replies[fixture.result_req] = reply
                     result = subprocess.run(
-                        [*sys.argv[1:], "-c", "run greet --id suite/follow --follow --input-json -"],
-                        input=payload, capture_output=True, env=env, timeout=5,
+                        [*shell_command, "-c", "run greet --id suite/follow --follow --input-json -"],
+                        input=fixture.payload, capture_output=True, env=env, timeout=5,
                     )
                     assert result.returncode != 0 and result.stdout == started, result
                     assert error in result.stderr and b"wrong output" not in result.stderr, result
@@ -771,16 +673,15 @@ def main():
                     expect(ok_arrow)
                     os.write(fd, f"{run_command} --follow\r".encode())
                     expect(started.rstrip())
-                    assert result_checked.wait(5), "did not start waiting for the result"
+                    assert fixture.result_checked.wait(5), "did not start waiting for the result"
                     os.write(fd, b"\x03")
                     expect(b"stopped waiting; workflow was not cancelled", err_arrow)
 
-                replies[result_req] = running
-                result_checked.clear()
+                fixture.replies[fixture.result_req] = fixture.running
+                fixture.result_checked.clear()
                 run_rc_pty_session("edit_mode: emacs\n", verify_follow_interrupt)
 
                 def verify_candidates(fd, expect):
-                    nonlocal lookup_mode
                     command = b"run tools --id picked-target\r"
                     browse = b"Ctrl+F Browse candidates"
                     expect(ok_arrow)
@@ -789,19 +690,19 @@ def main():
                     os.write(fd, b"keep-manual\x06")
                     first = expect(b"Lookup provider: list-builds", b"Enter to fetch candidates")
                     assert_inline(first)
-                    assert not lookup_starts and not target_runs
+                    assert not fixture.lookup_starts and not fixture.target_runs
 
-                    lookup_mode = "unsupported"
+                    fixture.lookup_mode = "unsupported"
                     os.write(fd, b"\r")
                     expect(b"broker does not support candidate browsing", b"keep-manual", browse)
-                    assert len(lookup_starts) == 1 and not lookup_results and not target_runs
+                    assert len(fixture.lookup_starts) == 1 and not fixture.lookup_results and not fixture.target_runs
 
-                    lookup_mode = "empty"
+                    fixture.lookup_mode = "empty"
                     os.write(fd, b"\x06")
                     expect(b"Enter to fetch candidates")
                     os.write(fd, b"\r")
                     expect(b"no candidates returned", b"keep-manual", browse)
-                    assert not target_runs
+                    assert not fixture.target_runs
 
                     def show_picker():
                         os.write(fd, b"\x06")
@@ -809,10 +710,10 @@ def main():
                         os.write(fd, b"\r")
                         return expect(b"plain:recovery", "Build B — recovery".encode(), "█".encode())
 
-                    lookup_mode = "normal"
+                    fixture.lookup_mode = "normal"
                     first = show_picker()
                     assert_inline(first)
-                    assert target_value.encode() not in first, first
+                    assert fixture.target_value.encode() not in first, first
                     os.write(fd, b"\x0e")  # Ctrl+N
                     expect("\x1b[7m› Build B — recovery".encode())
                     os.write(fd, b"\x10")  # Ctrl+P
@@ -830,65 +731,227 @@ def main():
                     expect(b"No matches")
                     os.write(fd, b"\r")
                     expect(b"No matches")
-                    assert not target_runs
+                    assert not fixture.target_runs
                     os.write(fd, b"\x1b")
                     expect(b"keep-manual", browse)
 
                     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
                     show_picker()
                     os.write(fd, "CAFÉ\r".encode())  # Match hidden value, not the label.
-                    expect(target_value.encode(), browse)
-                    assert not target_runs
+                    expect(fixture.target_value.encode(), browse)
+                    assert not fixture.target_runs
                     os.write(fd, b"\r")
                     expect(b"Enter to start")
-                    assert not target_runs
+                    assert not fixture.target_runs
                     os.write(fd, b"\r")
                     assert_inline_exit(expect(b"started RestoreWorkflow 'picked-target'", ok_arrow))
-                    assert target_runs == [{"source": target_value}], target_runs
+                    assert fixture.target_runs == [{"source": fixture.target_value}], fixture.target_runs
 
-                    lookup_mode = "block"
+                    fixture.lookup_mode = "block"
                     os.write(fd, command)
                     expect(browse)
                     os.write(fd, b"\x06")
                     expect(b"Enter to fetch candidates")
                     os.write(fd, b"\r")
                     expect(b"Starting lookup", b"Lookup ID: boreal-lookup-")
-                    assert blocked_start.wait(2)
+                    assert fixture.blocked_start.wait(2)
                     try:
                         start = time.monotonic()
                         os.write(fd, b"\x03")
                         assert_inline_exit(expect(b"start unknown; lookup may still run", ok_arrow))
                         assert time.monotonic() - start < 3, "abort waited for the blocked broker"
                     finally:
-                        release_start.set()
-                    assert len(lookup_starts) == 5 and len(target_runs) == 1
+                        fixture.release_start.set()
+                    assert len(fixture.lookup_starts) == 5 and len(fixture.target_runs) == 1
 
                 run_rc_pty_session("edit_mode: emacs\n", verify_candidates)
 
                 scripted = subprocess.run(
-                    [*sys.argv[1:], "-c", "run tools --id picked-target --input-json -"],
+                    [*shell_command, "-c", "run tools --id picked-target --input-json -"],
                     input=b'{"source":"manual script"}', capture_output=True, env=env, check=True, timeout=5,
                 )
                 assert b"started RestoreWorkflow 'picked-target'" in scripted.stdout
-                assert len(lookup_starts) == 5 and target_runs[-1] == {"source": "manual script"}
+                assert len(fixture.lookup_starts) == 5 and fixture.target_runs[-1] == {"source": "manual script"}
                 no_ask = subprocess.run(
-                    [*sys.argv[1:], "-c", "run tools --id picked-target --no-ask"],
+                    [*shell_command, "-c", "run tools --id picked-target --no-ask"],
                     capture_output=True, env=env, timeout=5,
                 )
-                assert no_ask.returncode != 0 and len(target_runs) == 2 and len(lookup_starts) == 5
-            finally:
-                stop_server.set()
-                srv.close()
-                thread.join(timeout=2)
-                env = orig_env
-        finally:
-            version_file.chmod(0o600)
-            schemas_yaml.chmod(0o600)
-            schema_yaml.chmod(0o600)
-            perms_yaml.chmod(0o600)
+                assert no_ask.returncode != 0 and len(fixture.target_runs) == 2 and len(fixture.lookup_starts) == 5
 
     print("PTY prompt, editing, history, forms, candidate lookups, pickers, messaging, follow, and secrets: passed")
 
 
+@contextmanager
+def live_fixture(tmp_path, env):
+    etc_dir = tmp_path / "etc-boreal"
+    (etc_dir / "users" / "alice").mkdir(parents=True)
+    etc_dir.chmod(0o700)
+    (etc_dir / "users").chmod(0o700)
+    (etc_dir / "users" / "alice").chmod(0o700)
+    version_file = etc_dir / "version"
+    version_file.write_text("0.2.0\n", encoding="utf-8")
+    version_file.chmod(0o400)
+    schema_dir = tmp_path / "schema"
+    schema_dir.mkdir()
+    schema_dir.chmod(0o755)
+    schema_yaml = schema_dir / "schema.yaml"
+    schema_yaml.write_text(
+        "greet:\n  workflow: DemoWorkflow\n  args:\n  - name: name\n    type: string\n"
+        """tools:
+  default_workflow: restore
+  workflows:
+    restore:
+      workflow: RestoreWorkflow
+      input_schema: |-
+        {"type":"object","required":["source"],"properties":{"source":{"type":"string"}}}
+      input_candidates:
+        field: source
+        provider: list-builds
+    list-builds:
+      workflow: ListBuilds
+      input_schema: |-
+        {"type":"object","properties":{},"additionalProperties":false}
+""",
+        encoding="utf-8",
+    )
+    schema_yaml.chmod(0o444)
+    schemas_yaml = etc_dir / "schemas.yaml"
+    schemas_yaml.write_text(
+        f"directories:\n  - {schema_dir}\n",
+        encoding="utf-8",
+    )
+    schemas_yaml.chmod(0o400)
+    perms_yaml = etc_dir / "users" / "alice" / "perms.yaml"
+    perms_yaml.write_text(
+        "user: alice\npermissions: {read: false, write: false}\nworkers:\n  greet:\n    package: greet\n    permissions: {read: false, write: false}\n"
+        "  tools:\n    package: tools\n    permissions: {read: false, write: false}\n",
+        encoding="utf-8",
+    )
+    perms_yaml.chmod(0o400)
+
+    try:
+        yield {
+            **env,
+            "BOREAL_TEST_ETC_DIR": str(etc_dir),
+            "BOREAL_TEST_CALLER": "alice",
+            "BOREAL_TEST_HOSTNAME": "demo-lab",
+            "BOREAL_TEST_BROKER_SOCKET": str(tmp_path / "broker.sock"),
+        }
+    finally:
+        version_file.chmod(0o600)
+        schemas_yaml.chmod(0o600)
+        schema_yaml.chmod(0o600)
+        perms_yaml.chmod(0o600)
+
+
+def wire_str(value):
+    return struct.pack(">I", len(value)) + value
+
+
+@contextmanager
+def fake_broker(env):
+    def send_message_req(kind, name, payload=None):
+        return (
+            b"\x0d" + wire_str(b"alice") + wire_str(b"suite/job")
+            + bytes([kind]) + wire_str(name)
+            + (b"\x00" if payload is None else b"\x01" + wire_str(payload))
+        )
+
+    owner = wire_str(b"alice")
+    worker = wire_str(b"greet")
+    workflow_id = wire_str(b"suite/follow")
+    run_id = wire_str(b"fixture-run")
+    payload = b'{"name":"Alice"}'
+    run_req = b"\x0c" + owner + worker + workflow_id + b"\x00" + wire_str(payload)
+    result_req = b"\x05" + owner + workflow_id
+    running = b"\x05\x02" + run_id
+    progress = b'{"status":"waiting","candidates":[{"id":1}]}'
+    replies = {
+        b"\x09": b"\x0a\x01\x00\x00\x00\x01\x00\x00\x00\x02\x01",
+        send_message_req(1, b"select-image", b"1"): b"\x0c",
+        send_message_req(2, b"progress"): b"\x0d" + wire_str(progress),
+        send_message_req(3, b"set_label", b'"reviewed"\n'): b"\x0d" + wire_str(b'"reviewed"'),
+        send_message_req(3, b"missing"): b"\x09\x03" + wire_str(b"handler not found"),
+        run_req: b"\x02" + owner + worker + wire_str(b"DemoWorkflow") + workflow_id + run_id,
+        result_req: running,
+    }
+    fixture = SimpleNamespace(
+        replies=replies, payload=payload, progress=progress, result_req=result_req, run_id=run_id,
+        running=running, result_checked=threading.Event(),
+        lookup_starts=[], lookup_results=[], target_runs=[], lookup_mode="normal",
+        blocked_start=threading.Event(), release_start=threading.Event(),
+        target_value="  café:recovery-42  ",
+    )
+    target_wire = wire_str(b"picked-target")
+    tools = wire_str(b"tools")
+    candidate_target = owner + tools + b"\x00" + wire_str(b"source")
+    candidate_rows = [(None, b"plain:recovery"), ("Build B — recovery".encode(), fixture.target_value.encode())]
+    candidate_rows += [(None, f"extra-{i:02}".encode()) for i in range(24)]
+    rows_reply = b"\x10" + struct.pack(">I", len(candidate_rows)) + b"".join(
+        (b"\x00" if label is None else b"\x01" + wire_str(label)) + wire_str(value)
+        for label, value in candidate_rows
+    )
+
+    def dynamic_reply(req):
+        if req.startswith(b"\x0e" + candidate_target + target_wire):
+            lookup_wire = req[len(b"\x0e" + candidate_target + target_wire):-len(wire_str(b"{}"))]
+            assert req.endswith(wire_str(b"{}")) and lookup_wire[4:].startswith(b"boreal-lookup-")
+            assert lookup_wire not in fixture.lookup_starts
+            fixture.lookup_starts.append(lookup_wire)
+            if fixture.lookup_mode == "block":
+                fixture.blocked_start.set()
+                fixture.release_start.wait(5)
+            if fixture.lookup_mode == "unsupported":
+                return b"\x09\x02" + wire_str(b"unknown Request tag")
+            return b"\x0e" + run_id
+        if fixture.lookup_starts and req == b"\x0f" + candidate_target + fixture.lookup_starts[-1] + run_id:
+            fixture.lookup_results.append(req)
+            if fixture.lookup_mode == "empty":
+                return b"\x10\x00\x00\x00\x00"
+            # Check a pending response before showing the picker.
+            return b"\x0f" if fixture.lookup_results.count(req) == 1 else rows_reply
+        if req.startswith(b"\x0c" + owner + tools + target_wire + b"\x00"):
+            offset = len(b"\x0c" + owner + tools + target_wire + b"\x00")
+            fixture.target_runs.append(json.loads(req[offset + 4:]))
+            return b"\x02" + owner + tools + wire_str(b"RestoreWorkflow") + target_wire + run_id
+        return replies.get(req)
+
+    stop_server = threading.Event()
+
+    def serve_broker():
+        while not stop_server.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            with conn, conn.makefile("rb") as reader:
+                conn.settimeout(2)
+                try:
+                    hdr = reader.read(4)
+                    if len(hdr) == 4:
+                        (plen,) = struct.unpack(">I", hdr)
+                        req = reader.read(plen)
+                        body = dynamic_reply(req)
+                        if req == result_req:
+                            fixture.result_checked.set()
+                        if body is not None:
+                            conn.sendall(struct.pack(">I", len(body)) + body)
+                except (ConnectionError, TimeoutError):
+                    pass  # The cancelled shell may already have exited.
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(env["BOREAL_TEST_BROKER_SOCKET"])
+        srv.listen(4)
+        srv.settimeout(0.2)
+        thread = threading.Thread(target=serve_broker)
+        thread.start()
+        try:
+            yield fixture
+        finally:
+            stop_server.set()
+            fixture.release_start.set()
+            thread.join()
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

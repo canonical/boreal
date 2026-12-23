@@ -36,6 +36,20 @@ cargo test --manifest-path updater/Cargo.toml --locked
   python3 tests/shell-pty.py shell/target/debug/boreal-shell
   ```
 
+  To drive the candidate picker yourself instead of running the scripted checks,
+  use a terminal on a development host without `/etc/boreal`:
+
+  ```sh
+  python3 tests/shell-pty.py --interactive shell/target/debug/boreal-shell
+  ```
+
+  Enter `run tools --id picked-target`, press **Ctrl+F**, then **Enter** to
+  fetch candidates. Type `café` to search or use the arrow keys to move.
+  **Enter** fills the field; press it twice more to accept and simulate a start.
+  **Esc** goes back, **Ctrl+C** cancels the form, and `exit` leaves the preview.
+  The preview uses a temporary home, fixture catalog, and fake broker. It does
+  not start real workflows.
+
 - **Docs changes:** Check links and anchors, verify commands against the
   implementation, and run `git diff --check`. Run changed examples when the
   prerequisites are available.
